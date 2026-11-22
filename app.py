@@ -1,7 +1,6 @@
 import os
 import re
 import socket
-import ssl
 from urllib.parse import urlparse, unquote
 from flask import Flask, render_template, request, jsonify
 import requests
@@ -35,6 +34,7 @@ KNOWN_BRANDS = {
 SUSPICIOUS_TLDS = {'.xyz', '.top', '.club', '.online', '.site', '.info', '.biz', '.click', '.link', '.zip', '.mov'}
 DANGEROUS_FILE_EXTS = ('.exe', '.apk', '.bat', '.cmd', '.scr', '.vbs', '.ps1', '.msi', '.iso', '.zip', '.rar')
 IP_PATTERN = re.compile(r'^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')
+MAX_HTML_BYTES = 500 * 1024
 
 
 def normalize_url(raw_url: str) -> str:
@@ -42,16 +42,6 @@ def normalize_url(raw_url: str) -> str:
     if not url.startswith(('http://', 'https://')):
         url = 'https://' + url
     return url
-
-
-def check_ssl_certificate(hostname: str) -> bool:
-    try:
-        context = ssl.create_default_context()
-        with socket.create_connection((hostname, 443), timeout=4) as sock:
-            with context.wrap_socket(sock, server_hostname=hostname):
-                return True
-    except Exception:
-        return False
 
 
 def check_dns_resolution(hostname: str) -> bool:
@@ -69,7 +59,7 @@ def has_punycode(text: str) -> bool:
 def analyze_html_sandbox(html_content: str, final_domain: str):
     """
     Logical & Stateless Sandbox:
-    Inspects raw HTML statically via BeautifulSoup without executing scripts.
+    Inspects HTML statically via BeautifulSoup without executing scripts.
     Focuses on real credential/exfiltration/evasion indicators.
     """
     deductions = 0
@@ -128,7 +118,8 @@ def analyze_html_sandbox(html_content: str, final_domain: str):
 def evaluate_url_nca(raw_url: str):
     """
     Balanced Multi-Layer Risk Scoring Model:
-    Evaluates URL structure, brand impersonation, DNS/SSL, redirects, and static HTML sandbox.
+    Evaluates URL structure, brand impersonation, DNS/HTTPS, redirects, and static HTML sandbox.
+    Avoids duplicate network connections and does not penalize score for slowness or timeouts.
     """
     score = 100
     warnings = []
@@ -183,7 +174,7 @@ def evaluate_url_nca(raw_url: str):
         score -= 15
         warnings.append("رابط مختصر: الوجهة النهائية مخفية خلف خدمة اختصار؛ تأكد من موثوقية مرسل الرابط.")
 
-    # 5. DNS & Transport security (HTTPS & SSL)
+    # 5. DNS check
     if not dns_ok:
         score -= 35
         warnings.append("تعذر حل اسم النطاق عبر DNS: النطاق قد يكون غير مسجل أو معطلاً أو كُتب بشكل خاطئ.")
@@ -194,12 +185,8 @@ def evaluate_url_nca(raw_url: str):
     if url.startswith('http://'):
         score -= 35
         warnings.append("اتصال غير مشفر (HTTP): البيانات المرسلة لا تمر عبر HTTPS؛ لا تدخل كلمات مرور أو بيانات بنكية.")
-    elif not is_ip:
-        if not check_ssl_certificate(domain):
-            score -= 25
-            warnings.append("مشكلة في شهادة SSL/TLS: تعذر التحقق من شهادة الأمان للخادم؛ يُنصح بعدم متابعة العمليات الحساسة.")
 
-    # 6. Redirect chain & HTML sandbox inspection
+    # 6. Redirect chain, HTTPS/SSL check & HTML sandbox inspection
     redirect_info = "مباشر (لا توجد إعادة توجيه)"
     final_url = url
     final_domain = domain
@@ -208,34 +195,38 @@ def evaluate_url_nca(raw_url: str):
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
         }
-        response = requests.get(url, timeout=6, allow_redirects=True, headers=headers)
-        final_url = response.url
-        final_domain = urlparse(final_url).netloc.lower().split(':')[0]
+        with requests.get(url, timeout=3.5, allow_redirects=True, headers=headers, stream=True) as response:
+            final_url = response.url
+            final_domain = urlparse(final_url).netloc.lower().split(':')[0]
 
-        if len(response.history) > 0:
-            redirect_info = f"تم التتبع عبر {len(response.history)} قفزة إلى: {final_domain}"
-            if final_domain != domain and not final_domain.endswith('.' + domain):
-                score -= 20
-                warnings.append(f"تغيير النطاق بعد التوجيه: انتقل الرابط من ({domain}) إلى ({final_domain})؛ راجع الوجهة النهائية قبل التفاعل.")
+            if len(response.history) > 0:
+                redirect_info = f"تم التتبع عبر {len(response.history)} قفزة إلى: {final_domain}"
+                if final_domain != domain and not final_domain.endswith('.' + domain):
+                    score -= 20
+                    warnings.append(f"تغيير النطاق بعد التوجيه: انتقل الرابط من ({domain}) إلى ({final_domain})؛ راجع الوجهة النهائية قبل التفاعل.")
 
-        if response.status_code >= 400:
-            score -= 10
-            warnings.append(f"استجابة خادم غير طبيعية (HTTP {response.status_code}): الصفحة قد تكون مقيدة أو غير متاحة بشكل طبيعي.")
+            if response.status_code >= 400:
+                warnings.append(f"ملاحظة: استجابة الخادم كانت ({response.status_code})؛ قد يكون الوصول مقيداً مؤقتاً ولا يؤثر ذلك على النقاط.")
 
-        if 'text/html' in response.headers.get('Content-Type', ''):
-            sandbox_deductions, sandbox_findings = analyze_html_sandbox(response.text, final_domain)
-            score -= sandbox_deductions
-            warnings.extend(sandbox_findings)
+            content_type = response.headers.get('Content-Type', '')
+            if 'text/html' in content_type.lower():
+                raw_html = response.raw.read(MAX_HTML_BYTES, decode_content=True)
+                html_text = raw_html.decode(response.encoding or 'utf-8', errors='ignore')
+                sandbox_deductions, sandbox_findings = analyze_html_sandbox(html_text, final_domain)
+                score -= sandbox_deductions
+                warnings.extend(sandbox_findings)
 
+    except requests.exceptions.SSLError:
+        if not is_ip and url.startswith('https://'):
+            score -= 25
+            warnings.append("مشكلة في شهادة SSL/TLS: تعذر التحقق من شهادة الأمان للخادم؛ يُنصح بعدم متابعة العمليات الحساسة.")
     except requests.exceptions.Timeout:
-        score -= 20
-        warnings.append("تأخر استجابة الخادم (Timeout): الخادم لم يستجب خلال المهلة المحددة؛ قد يكون بطيئاً أو مقيداً للفحص الآلي.")
+        warnings.append("ملاحظة: تأخرت استجابة الخادم أثناء الفحص ولم يتم خصم نقاط بسبب البطء.")
     except requests.exceptions.RequestException:
         if is_shortener:
             warnings.append("ملاحظة: خدمة اختصار الروابط قيّدت الفحص الآلي؛ تحقق من مصدر الرابط قبل فتحه.")
         else:
-            score -= 20
-            warnings.append("تعذر قراءة محتوى الصفحة: الخادم قد يمنع الفحص الآلي أو يواجه مشكلة مؤقتة.")
+            warnings.append("ملاحظة: تعذر قراءة محتوى الصفحة بالكامل ولم يتم خصم نقاط بسبب ذلك.")
 
     score = max(0, min(100, score))
 
