@@ -161,7 +161,7 @@
                 </div>
 
                 <div id="urlHint" class="text-xs text-slate-400 leading-relaxed">
-                    * سيتم تحليل نطاق الرابط، بروتوكول الأمان HTTPS، ومطابقته مع معايير الهيئة الوطنية للأمن السيبراني.
+* سيتم تحليل نطاق الرابط، بروتوكول الأمان HTTPS، ومطابقته مع معايير الهيئة الوطنية للأمن السيبراني.
                 </div>
 
                 <button onclick="processUrlCheck()" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium py-3 rounded-xl transition flex items-center justify-center space-x-2 rtl:space-x-reverse shadow-md shadow-blue-600/20">
@@ -374,7 +374,6 @@
             stopCamera();
         }
 
-        // فحص الرابط المباشر
         function processUrlCheck() {
             const urlInput = document.getElementById('targetUrl').value.trim();
             const t = i18n[currentLang];
@@ -389,12 +388,11 @@
             sendUrlToBackend(urlInput, 'urlResult', 'urlLoading', 'urlInputForm');
         }
 
-        // إرسال أي رابط (مباشر أو مستخرج من QR) إلى السيرفر
         function sendUrlToBackend(urlToCheck, resultId, loadingId, formId) {
             fetch('/scan', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ url: urlToCheck })
+                body: JSON.stringify({ url: urlToCheck, lang: currentLang })
             })
             .then(res => res.json())
             .then(data => {
@@ -410,7 +408,6 @@
             });
         }
 
-        // عرض النتيجة الموحدة للروابط والـ QR
         function renderResult(container, link, data) {
             const t = i18n[currentLang];
             
@@ -514,7 +511,6 @@
             `;
         }
 
-        // قراءة QR Code من صورة مرفوعة بدقة عالية
         function handleQrUpload(event) {
             const file = event.target.files[0];
             if (!file) return;
@@ -542,6 +538,7 @@
                     } else {
                         const formData = new FormData();
                         formData.append('file', file);
+                        formData.append('lang', currentLang);
 
                         fetch('/scan-qr', { method: 'POST', body: formData })
                             .then(res => res.json())
@@ -549,7 +546,7 @@
                                 document.getElementById('qrLoading').classList.add('hidden');
                                 const resultDiv = document.getElementById('qrResult');
                                 resultDiv.classList.remove('hidden');
-                                renderResult(resultDiv, data.extracted_url || 'لم يتم العثور على رابط', data);
+                                renderResult(resultDiv, data.extracted_url || (currentLang === 'ar' ? 'لم يتم العثور على رابط' : 'No URL found'), data);
                             })
                             .catch(() => {
                                 document.getElementById('qrLoading').classList.add('hidden');
@@ -563,7 +560,6 @@
             reader.readAsDataURL(file);
         }
 
-        // تشغيل الكاميرا للمسح المباشر
         function toggleCamera() {
             const container = document.getElementById('cameraContainer');
             const t = i18n[currentLang];
@@ -587,7 +583,6 @@
             }
         }
 
-        // التقاط وقراءة رمز QR تلقائياً من بث الكاميرا (تم تصحيح inversionAttempts لتصبح attemptBoth)
         function tickQrCamera() {
             const video = document.getElementById('qrVideo');
             const canvas = document.getElementById('qrCanvas');
