@@ -10,6 +10,7 @@ from pyzbar import pyzbar
 
 app = Flask(__name__)
 
+# Reuse HTTP session for faster TCP/TLS handshakes
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.headers.update({
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -43,6 +44,17 @@ IP_PATTERN = re.compile(r'^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')
 MAX_HTML_BYTES = 150 * 1024
 
 
+def resolve_lang(explicit_lang=None) -> str:
+    if explicit_lang:
+        val = str(explicit_lang).strip().lower()
+        if val in ('ar', 'en'):
+            return val
+    accept_lang = request.headers.get('Accept-Language', '').lower()
+    if accept_lang.startswith('en'):
+        return 'en'
+    return 'ar'
+
+
 def msg(lang: str, ar_text: str, en_text: str) -> str:
     return en_text if lang == 'en' else ar_text
 
@@ -66,7 +78,11 @@ def has_punycode(text: str) -> bool:
     return bool(re.search(r'(^|[.@/])xn--', text.lower()))
 
 
-def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'en'):
+def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar'):
+    """
+    Fast Stateless HTML Sandbox:
+    Inspects HTML statically via BeautifulSoup without executing scripts.
+    """
     deductions = 0
     findings = []
     soup = BeautifulSoup(html_content, 'html.parser')
@@ -133,7 +149,10 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'en')
     return deductions, findings
 
 
-def evaluate_url_nca(raw_url: str, lang: str = 'en'):
+def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
+    """
+    Fast & Accurate Multi-Layer Risk Scoring Model.
+    """
     score = 100
     warnings = []
 
@@ -232,7 +251,11 @@ def evaluate_url_nca(raw_url: str, lang: str = 'en'):
             "DNS resolution failed: The domain may be unregistered, inactive, or mistyped."
         ))
         score = max(0, min(100, score))
-        status = msg(lang, "الموقع خطير ومشبوه جداً", "The website is dangerous and highly suspicious") if score < 50 else msg(lang, "الموقع مشبوه ويحتاج الحذر", "The website is suspicious; proceed with caution")
+        status = (
+            msg(lang, "الموقع خطير ومشبوه جداً", "The website is dangerous and highly suspicious")
+            if score < 50
+            else msg(lang, "الموقع مشبوه ويحتاج الحذر", "The website is suspicious; proceed with caution")
+        )
         return score, status, warnings, url, msg(lang, "تعذر الوصول (DNS)", "Unreachable (DNS)")
 
     if url.startswith('http://'):
@@ -312,15 +335,13 @@ def home():
 
 @app.route('/scan', methods=['POST'])
 def scan():
-    data = request.get_json(silent=True)
-    if not data or 'url' not in data:
-        return jsonify({'error': 'Please provide a valid URL'}), 400
+    data = request.get_json(silent=True) or {}
+    lang = resolve_lang(data.get('lang'))
+
+    if 'url' not in data:
+        return jsonify({'error': msg(lang, 'الرجاء إرسال الرابط بشكل صحيح', 'Please provide a valid URL')}), 400
 
     raw_url = str(data.get('url', '')).strip()
-    lang = str(data.get('lang', 'en')).strip().lower()
-    if lang not in ('ar', 'en'):
-        lang = 'en'
-
     if not raw_url:
         return jsonify({'error': msg(lang, 'حقل الرابط فارغ', 'URL field is empty')}), 400
 
@@ -337,9 +358,7 @@ def scan():
 
 @app.route('/scan-qr', methods=['POST'])
 def scan_qr():
-    lang = str(request.form.get('lang', 'en')).strip().lower()
-    if lang not in ('ar', 'en'):
-        lang = 'en'
+    lang = resolve_lang(request.form.get('lang'))
 
     if 'file' not in request.files:
         return jsonify({'error': msg(lang, 'لم يتم إرفاق صورة الباركود', 'No QR image attached')}), 400
@@ -367,7 +386,7 @@ def scan_qr():
             'redirect_info': redirect_info
         })
     except Exception as e:
-        return jsonify({'error': f'Error processing image: {str(e)}'}), 500
+        return jsonify({'error': msg(lang, f'خطأ في معالجة الصورة: {str(e)}', f'Error processing image: {str(e)}')}), 500
 
 
 if __name__ == '__main__':
