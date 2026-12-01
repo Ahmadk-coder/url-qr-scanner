@@ -10,6 +10,12 @@ from pyzbar import pyzbar
 
 app = Flask(__name__)
 
+HTTP_SESSION = requests.Session()
+HTTP_SESSION.headers.update({
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+})
+
 SHORTENER_DOMAINS = {
     'bit.ly', 't.co', 'goo.gl', 'ow.ly', 'me-qr.com',
     'tinyurl.com', 'lnkiy.in', 'is.gd', 'buff.ly', 'cutt.ly', 'rebrand.ly'
@@ -34,7 +40,11 @@ KNOWN_BRANDS = {
 SUSPICIOUS_TLDS = {'.xyz', '.top', '.club', '.online', '.site', '.info', '.biz', '.click', '.link', '.zip', '.mov'}
 DANGEROUS_FILE_EXTS = ('.exe', '.apk', '.bat', '.cmd', '.scr', '.vbs', '.ps1', '.msi', '.iso', '.zip', '.rar')
 IP_PATTERN = re.compile(r'^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')
-MAX_HTML_BYTES = 500 * 1024
+MAX_HTML_BYTES = 150 * 1024
+
+
+def msg(lang: str, ar_text: str, en_text: str) -> str:
+    return en_text if lang == 'en' else ar_text
 
 
 def normalize_url(raw_url: str) -> str:
@@ -56,33 +66,34 @@ def has_punycode(text: str) -> bool:
     return bool(re.search(r'(^|[.@/])xn--', text.lower()))
 
 
-def analyze_html_sandbox(html_content: str, final_domain: str):
-    """
-    Logical & Stateless Sandbox:
-    Inspects HTML statically via BeautifulSoup without executing scripts.
-    Focuses on real credential/exfiltration/evasion indicators.
-    """
+def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'en'):
     deductions = 0
     findings = []
     soup = BeautifulSoup(html_content, 'html.parser')
 
     # 1. Password fields on non-official domains
-    password_inputs = soup.find_all('input', {'type': 'password'})
-    if password_inputs:
+    if soup.find('input', {'type': 'password'}):
         is_official = final_domain.endswith(('.gov.sa', '.edu.sa', '.org.sa', '.com.sa'))
         if not is_official:
             deductions += 25
-            findings.append("حقل كلمة مرور على نطاق عام: الصفحة تطلب كلمة مرور خارج نطاق رسمي معروف؛ لا تدخل بيانات حساسة إلا بعد التحقق من مصدر الرابط.")
+            findings.append(msg(
+                lang,
+                "حقل كلمة مرور على نطاق عام: الصفحة تطلب كلمة مرور خارج نطاق رسمي معروف؛ لا تدخل بيانات حساسة إلا بعد التحقق من مصدر الرابط.",
+                "Password field on generic domain: This page requests a password outside a verified official domain; avoid entering credentials unless trusted."
+            ))
 
     # 2. Forms submitting to a different external domain
-    forms = soup.find_all('form')
-    for form in forms:
+    for form in soup.find_all('form'):
         action = form.get('action', '').strip()
         if action.startswith(('http://', 'https://')):
             action_domain = urlparse(action).netloc.lower().split(':')[0]
             if action_domain and action_domain != final_domain and not action_domain.endswith('.' + final_domain):
                 deductions += 35
-                findings.append(f"إرسال بيانات لنطاق خارجي ({action_domain}): النموذج يرسل المدخلات لخادم مختلف عن نطاق الصفحة؛ تجنب إدخال أي بيانات هنا.")
+                findings.append(msg(
+                    lang,
+                    f"إرسال بيانات لنطاق خارجي ({action_domain}): النموذج يرسل المدخلات لخادم مختلف عن نطاق الصفحة؛ تجنب إدخال أي بيانات هنا.",
+                    f"External form submission ({action_domain}): Form data is sent to a different external domain; do not submit sensitive details."
+                ))
                 break
 
     # 3. Hidden iframes
@@ -90,37 +101,39 @@ def analyze_html_sandbox(html_content: str, final_domain: str):
         style = iframe.get('style', '').replace(' ', '').lower()
         if 'display:none' in style or 'visibility:hidden' in style or iframe.get('width') == '0' or iframe.get('height') == '0':
             deductions += 25
-            findings.append("إطار مخفي (Hidden Iframe): توجد نافذة مضمنة مخفية داخل الصفحة قد تُستخدم للتحميل أو التتبع الخفي.")
+            findings.append(msg(
+                lang,
+                "إطار مخفي (Hidden Iframe): توجد نافذة مضمنة مخفية داخل الصفحة قد تُستخدم للتحميل أو التتبع الخفي.",
+                "Hidden Iframe detected: An invisible embedded frame was found in the page structure."
+            ))
             break
 
     # 4. Obfuscated inline scripts
-    obfuscation_hits = 0
     for script in soup.find_all('script'):
         script_text = script.string or ''
         if any(pattern in script_text for pattern in ('eval(atob(', 'String.fromCharCode(', 'unescape(')):
-            obfuscation_hits += 1
-
-    if obfuscation_hits > 0:
-        deductions += 25
-        findings.append("كود جافا سكريبت مموه: الصفحة تحتوي على دوال فك تشفير/تمويه شائعة في إخفاء السلوك البرمجي.")
+            deductions += 25
+            findings.append(msg(
+                lang,
+                "كود جافا سكريبت مموه: الصفحة تحتوي على دوال فك تشفير/تمويه شائعة في إخفاء السلوك البرمجي.",
+                "Obfuscated JavaScript detected: The page contains encoding/obfuscation patterns often used to conceal script behavior."
+            ))
+            break
 
     # 5. Meta refresh auto-redirect
     meta_refresh = soup.find('meta', attrs={'http-equiv': re.compile(r'^refresh$', re.I)})
-    if meta_refresh:
-        content = meta_refresh.get('content', '').lower()
-        if 'url=' in content:
-            deductions += 20
-            findings.append("إعادة توجيه تلقائية (Meta Refresh): الصفحة تحوّل المستخدم تلقائياً إلى وجهة أخرى.")
+    if meta_refresh and 'url=' in meta_refresh.get('content', '').lower():
+        deductions += 20
+        findings.append(msg(
+            lang,
+            "إعادة توجيه تلقائية (Meta Refresh): الصفحة تحوّل المستخدم تلقائياً إلى وجهة أخرى.",
+            "Automatic Meta Refresh redirect: The page automatically redirects visitors to another destination."
+        ))
 
     return deductions, findings
 
 
-def evaluate_url_nca(raw_url: str):
-    """
-    Balanced Multi-Layer Risk Scoring Model:
-    Evaluates URL structure, brand impersonation, DNS/HTTPS, redirects, and static HTML sandbox.
-    Avoids duplicate network connections and does not penalize score for slowness or timeouts.
-    """
+def evaluate_url_nca(raw_url: str, lang: str = 'en'):
     score = 100
     warnings = []
 
@@ -131,114 +144,163 @@ def evaluate_url_nca(raw_url: str):
     path_lower = parsed.path.lower()
 
     if not domain or '.' not in domain:
-        return 0, "رابط غير صالح", ["صيغة الرابط غير صحيحة؛ تأكد من كتابة اسم النطاق بشكل صحيح."], url, "لم يتم الفحص"
+        return (
+            0,
+            msg(lang, "رابط غير صالح", "Invalid URL"),
+            [msg(lang, "صيغة الرابط غير صحيحة؛ تأكد من كتابة اسم النطاق بشكل صحيح.", "Invalid URL format; please check the domain name.")],
+            url,
+            msg(lang, "لم يتم الفحص", "Not scanned")
+        )
 
     is_ip = bool(IP_PATTERN.match(domain))
-    dns_ok = check_dns_resolution(domain)
 
-    # 1. Direct executable/archive download
+    # 1. Lexical & structural checks
     if path_lower.endswith(DANGEROUS_FILE_EXTS):
         score -= 40
-        warnings.append("ملف قابل للتنفيذ أو مضغوط مباشرة: لا تشغّل الملف بعد تحميله إلا إذا كنت واثقاً تماماً من مصدره.")
+        warnings.append(msg(
+            lang,
+            "ملف قابل للتنفيذ أو مضغوط مباشرة: لا تشغّل الملف بعد تحميله إلا إذا كنت واثقاً تماماً من مصدره.",
+            "Direct executable or archive file: Do not run downloaded files unless you completely trust the source."
+        ))
 
-    # 2. Lexical & structural checks
     if '@' in decoded_url:
         score -= 35
-        warnings.append("وجود رمز (@) في الرابط: يُستخدم أحياناً للتمويه وإيهام المستخدم بنطاق مختلف عن الوجهة الفعلية.")
+        warnings.append(msg(
+            lang,
+            "وجود رمز (@) في الرابط: يُستخدم أحياناً للتمويه وإيهام المستخدم بنطاق مختلف عن الوجهة الفعلية.",
+            "Deceptive '@' symbol in URL: Often used to obscure the actual destination domain."
+        ))
 
     if has_punycode(decoded_url):
         score -= 35
-        warnings.append("ترميز Punycode (xn--): قد يُستخدم لتقليد حروف متشابهة بصرياً؛ تحقق من عنوان الموقع يدوياً.")
+        warnings.append(msg(
+            lang,
+            "ترميز Punycode (xn--): قد يُستخدم لتقليد حروف متشابهة بصرياً؛ تحقق من عنوان الموقع يدوياً.",
+            "Punycode encoding (xn--): May be used for homograph domain spoofing; verify the domain carefully."
+        ))
 
     if is_ip:
         score -= 40
-        warnings.append("عنوان IP مباشر بدل اسم نطاق: الروابط المباشرة بأرقام IP شائعة في الصفحات غير الموثوقة أو المؤقتة.")
+        warnings.append(msg(
+            lang,
+            "عنوان IP مباشر بدل اسم نطاق: الروابط المباشرة بأرقام IP شائعة في الصفحات غير الموثوقة أو المؤقتة.",
+            "Direct IP address used instead of a domain name: Frequently associated with untrusted or temporary hosts."
+        ))
     elif domain.count('.') >= 3 and not domain.endswith('.sa'):
         score -= 15
-        warnings.append("نطاقات فرعية متعددة: كثرة النطاقات الفرعية قد تُستخدم لإخفاء النطاق الأساسي.")
+        warnings.append(msg(
+            lang,
+            "نطاقات فرعية متعددة: كثرة النطاقات الفرعية قد تُستخدم لإخفاء النطاق الأساسي.",
+            "Multiple subdomains detected: Excessive subdomains may be used to mask the primary domain."
+        ))
 
     if not is_ip and any(domain.endswith(tld) for tld in SUSPICIOUS_TLDS):
         score -= 20
-        warnings.append("امتداد نطاق عالي المخاطر: هذا الامتداد يظهر بكثرة في الروابط المشبوهة؛ تعامل مع محتواه بحذر.")
+        warnings.append(msg(
+            lang,
+            "امتداد نطاق عالي المخاطر: هذا الامتداد يظهر بكثرة في الروابط المشبوهة؛ تعامل مع محتواه بحذر.",
+            "High-risk top-level domain (TLD): This domain extension is commonly abused in suspicious campaigns."
+        ))
 
-    # 3. Brand impersonation check
+    # 2. Brand impersonation check
     if not is_ip:
         for brand, expected_suffix in KNOWN_BRANDS.items():
             if brand in domain and not domain.endswith(expected_suffix):
                 score -= 45
-                warnings.append(f"احتمال انتحال جهة ({brand}): النطاق لا ينتهي بالامتداد المتوقع ({expected_suffix})؛ افتح الموقع الرسمي مباشرة من المتصفح.")
+                warnings.append(msg(
+                    lang,
+                    f"احتمال انتحال جهة ({brand}): النطاق لا ينتهي بالامتداد المتوقع ({expected_suffix})؛ افتح الموقع الرسمي مباشرة من المتصفح.",
+                    f"Potential brand impersonation ({brand}): Domain does not end with the official suffix ({expected_suffix})."
+                ))
 
-    # 4. Shortener check
+    # 3. Shortener check
     is_shortener = any(domain == s or domain.endswith('.' + s) for s in SHORTENER_DOMAINS)
     if is_shortener:
         score -= 15
-        warnings.append("رابط مختصر: الوجهة النهائية مخفية خلف خدمة اختصار؛ تأكد من موثوقية مرسل الرابط.")
+        warnings.append(msg(
+            lang,
+            "رابط مختصر: الوجهة النهائية مخفية خلف خدمة اختصار؛ تأكد من موثوقية مرسل الرابط.",
+            "Shortened URL: The final destination is hidden behind a URL shortener; verify the sender."
+        ))
 
-    # 5. DNS check
-    if not dns_ok:
+    # 4. DNS check
+    if not check_dns_resolution(domain):
         score -= 35
-        warnings.append("تعذر حل اسم النطاق عبر DNS: النطاق قد يكون غير مسجل أو معطلاً أو كُتب بشكل خاطئ.")
+        warnings.append(msg(
+            lang,
+            "تعذر حل اسم النطاق عبر DNS: النطاق قد يكون غير مسجل أو معطلاً أو كُتب بشكل خاطئ.",
+            "DNS resolution failed: The domain may be unregistered, inactive, or mistyped."
+        ))
         score = max(0, min(100, score))
-        status = "الموقع خطير ومشبوه جداً" if score < 50 else "الموقع مشبوه ويحتاج الحذر"
-        return score, status, warnings, url, "تعذر الوصول (DNS)"
+        status = msg(lang, "الموقع خطير ومشبوه جداً", "The website is dangerous and highly suspicious") if score < 50 else msg(lang, "الموقع مشبوه ويحتاج الحذر", "The website is suspicious; proceed with caution")
+        return score, status, warnings, url, msg(lang, "تعذر الوصول (DNS)", "Unreachable (DNS)")
 
     if url.startswith('http://'):
         score -= 35
-        warnings.append("اتصال غير مشفر (HTTP): البيانات المرسلة لا تمر عبر HTTPS؛ لا تدخل كلمات مرور أو بيانات بنكية.")
+        warnings.append(msg(
+            lang,
+            "اتصال غير مشفر (HTTP): البيانات المرسلة لا تمر عبر HTTPS؛ لا تدخل كلمات مرور أو بيانات بنكية.",
+            "Unencrypted HTTP connection: Traffic is not protected by HTTPS; never enter passwords or sensitive data."
+        ))
 
-    # 6. Redirect chain, HTTPS/SSL check & HTML sandbox inspection
-    redirect_info = "مباشر (لا توجد إعادة توجيه)"
+    # 5. Fast Redirect & Static HTML Sandbox inspection (No timeout/slowness notes)
+    redirect_info = msg(lang, "مباشر (لا توجد إعادة توجيه)", "Direct (No redirects)")
     final_url = url
     final_domain = domain
 
     try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-        }
-        with requests.get(url, timeout=3.5, allow_redirects=True, headers=headers, stream=True) as response:
+        with HTTP_SESSION.get(url, timeout=(1.5, 2.0), allow_redirects=True, stream=True) as response:
             final_url = response.url
             final_domain = urlparse(final_url).netloc.lower().split(':')[0]
 
             if len(response.history) > 0:
-                redirect_info = f"تم التتبع عبر {len(response.history)} قفزة إلى: {final_domain}"
+                redirect_info = msg(
+                    lang,
+                    f"تم التتبع عبر {len(response.history)} قفزة إلى: {final_domain}",
+                    f"Traced across {len(response.history)} hop(s) to: {final_domain}"
+                )
                 if final_domain != domain and not final_domain.endswith('.' + domain):
                     score -= 20
-                    warnings.append(f"تغيير النطاق بعد التوجيه: انتقل الرابط من ({domain}) إلى ({final_domain})؛ راجع الوجهة النهائية قبل التفاعل.")
-
-            if response.status_code >= 400:
-                warnings.append(f"ملاحظة: استجابة الخادم كانت ({response.status_code})؛ قد يكون الوصول مقيداً مؤقتاً ولا يؤثر ذلك على النقاط.")
+                    warnings.append(msg(
+                        lang,
+                        f"تغيير النطاق بعد التوجيه: انتقل الرابط من ({domain}) إلى ({final_domain})؛ راجع الوجهة النهائية قبل التفاعل.",
+                        f"Cross-domain redirect detected: Redirected from ({domain}) to ({final_domain}); verify the final destination."
+                    ))
 
             content_type = response.headers.get('Content-Type', '')
             if 'text/html' in content_type.lower():
                 raw_html = response.raw.read(MAX_HTML_BYTES, decode_content=True)
                 html_text = raw_html.decode(response.encoding or 'utf-8', errors='ignore')
-                sandbox_deductions, sandbox_findings = analyze_html_sandbox(html_text, final_domain)
+                sandbox_deductions, sandbox_findings = analyze_html_sandbox(html_text, final_domain, lang)
                 score -= sandbox_deductions
                 warnings.extend(sandbox_findings)
 
     except requests.exceptions.SSLError:
         if not is_ip and url.startswith('https://'):
             score -= 25
-            warnings.append("مشكلة في شهادة SSL/TLS: تعذر التحقق من شهادة الأمان للخادم؛ يُنصح بعدم متابعة العمليات الحساسة.")
-    except requests.exceptions.Timeout:
-        warnings.append("ملاحظة: تأخرت استجابة الخادم أثناء الفحص ولم يتم خصم نقاط بسبب البطء.")
+            warnings.append(msg(
+                lang,
+                "مشكلة في شهادة SSL/TLS: تعذر التحقق من شهادة الأمان للخادم؛ يُنصح بعدم متابعة العمليات الحساسة.",
+                "SSL/TLS certificate issue: Unable to verify the server's security certificate."
+            ))
     except requests.exceptions.RequestException:
-        if is_shortener:
-            warnings.append("ملاحظة: خدمة اختصار الروابط قيّدت الفحص الآلي؛ تحقق من مصدر الرابط قبل فتحه.")
-        else:
-            warnings.append("ملاحظة: تعذر قراءة محتوى الصفحة بالكامل ولم يتم خصم نقاط بسبب ذلك.")
+        pass
 
     score = max(0, min(100, score))
 
     if score >= 80:
-        status = "الموقع يبدو آمن"
+        status = msg(lang, "الموقع يبدو آمن", "The website appears safe")
     elif score >= 50:
-        status = "الموقع مشبوه ويحتاج الحذر"
+        status = msg(lang, "الموقع مشبوه ويحتاج الحذر", "The website is suspicious; proceed with caution")
     else:
-        status = "الموقع خطير ومشبوه جداً"
+        status = msg(lang, "الموقع خطير ومشبوه جداً", "The website is dangerous and highly suspicious")
 
     if not warnings:
-        warnings.append("لا توجد مؤشرات خطورة واضحة في الفحص الهيكلي أو السلوكي أو محتوى الصفحة؛ مع ذلك يظل الحذر مطلوباً عند إدخال أي بيانات.")
+        warnings.append(msg(
+            lang,
+            "لا توجد مؤشرات خطورة واضحة في الفحص الهيكلي أو السلوكي؛ مع ذلك يُنصح دائماً بالتحقق من مصدر الرابط قبل إدخال أي بيانات.",
+            "No obvious structural or behavioral risk indicators were detected; however, always verify the source before entering sensitive data."
+        ))
 
     return score, status, warnings, final_url, redirect_info
 
@@ -252,13 +314,17 @@ def home():
 def scan():
     data = request.get_json(silent=True)
     if not data or 'url' not in data:
-        return jsonify({'error': 'الرجاء إرسال الرابط بشكل صحيح'}), 400
+        return jsonify({'error': 'Please provide a valid URL'}), 400
 
     raw_url = str(data.get('url', '')).strip()
-    if not raw_url:
-        return jsonify({'error': 'حقل الرابط فارغ'}), 400
+    lang = str(data.get('lang', 'en')).strip().lower()
+    if lang not in ('ar', 'en'):
+        lang = 'en'
 
-    score, status, warnings, final_url, redirect_info = evaluate_url_nca(raw_url)
+    if not raw_url:
+        return jsonify({'error': msg(lang, 'حقل الرابط فارغ', 'URL field is empty')}), 400
+
+    score, status, warnings, final_url, redirect_info = evaluate_url_nca(raw_url, lang)
 
     return jsonify({
         'url': final_url,
@@ -271,22 +337,26 @@ def scan():
 
 @app.route('/scan-qr', methods=['POST'])
 def scan_qr():
+    lang = str(request.form.get('lang', 'en')).strip().lower()
+    if lang not in ('ar', 'en'):
+        lang = 'en'
+
     if 'file' not in request.files:
-        return jsonify({'error': 'لم يتم إرفاق صورة الباركود'}), 400
+        return jsonify({'error': msg(lang, 'لم يتم إرفاق صورة الباركود', 'No QR image attached')}), 400
 
     file = request.files['file']
     if not file or file.filename == '':
-        return jsonify({'error': 'لم يتم اختيار ملف صالح'}), 400
+        return jsonify({'error': msg(lang, 'لم يتم اختيار ملف صالح', 'No valid file selected')}), 400
 
     try:
         image = Image.open(file.stream)
         decoded_objects = pyzbar.decode(image)
 
         if not decoded_objects:
-            return jsonify({'error': 'تعذر قراءة رمز QR من الصورة المرفوعة'}), 400
+            return jsonify({'error': msg(lang, 'تعذر قراءة رمز QR من الصورة المرفوعة', 'Could not decode QR code from the uploaded image')}), 400
 
         extracted_url = decoded_objects[0].data.decode('utf-8').strip()
-        score, status, warnings, final_url, redirect_info = evaluate_url_nca(extracted_url)
+        score, status, warnings, final_url, redirect_info = evaluate_url_nca(extracted_url, lang)
 
         return jsonify({
             'success': True,
@@ -297,7 +367,7 @@ def scan_qr():
             'redirect_info': redirect_info
         })
     except Exception as e:
-        return jsonify({'error': f'خطأ في معالجة الصورة: {str(e)}'}), 500
+        return jsonify({'error': f'Error processing image: {str(e)}'}), 500
 
 
 if __name__ == '__main__':
