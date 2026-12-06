@@ -3,7 +3,7 @@ import os
 import re
 import socket
 from datetime import datetime, timezone
-from urllib.parse import urlparse, unquote, urljoin
+from urllib.parse import urlparse, unquote
 from flask import Flask, render_template, request, jsonify
 import requests
 from bs4 import BeautifulSoup
@@ -164,7 +164,7 @@ class SelfLearningAIEngine:
 
         if score >= 80:
             risk_label = 'safe'
-        elif score >= 50:
+        elif score >= 40:
             risk_label = 'suspicious'
         else:
             risk_label = 'malicious'
@@ -450,7 +450,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         AI_ENGINE.record_and_learn(domain, url, score, ['DNS Unreachable'], source_entity)
         status = (
             msg(lang, "الموقع خطير ومشبوه جداً", "The website is dangerous and highly suspicious")
-            if score < 50
+            if score < 40
             else msg(lang, "الموقع مشبوه ويحتاج الحذر", "The website is suspicious; proceed with caution")
         )
         return score, status, warnings, url, msg(lang, "تعذر الوصول (DNS)", "Unreachable (DNS)")
@@ -531,7 +531,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
 
     if score >= 80:
         status = msg(lang, "الموقع يبدو آمن", "The website appears safe")
-    elif score >= 50:
+    elif score >= 40:
         status = msg(lang, "الموقع مشبوه ويحتاج الحذر", "The website is suspicious; proceed with caution")
     else:
         status = msg(lang, "الموقع خطير ومشبوه جداً", "The website is dangerous and highly suspicious")
