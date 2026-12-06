@@ -24,6 +24,8 @@ SHORTENER_DOMAINS = {
     'tinyurl.com', 'lnkiy.in', 'is.gd', 'buff.ly', 'cutt.ly', 'rebrand.ly'
 }
 
+TRUSTED_APP_STORES = {'apps.apple.com', 'play.google.com'}
+
 KNOWN_BRANDS = {
     'absher': '.gov.sa',
     'nafath': '.gov.sa',
@@ -98,6 +100,8 @@ def build_url_ai_model():
         ("https support google com accounts answer", 0),
         ("https www linkedin com learning topics", 0),
         ("https www coursera org courses cybersecurity", 0),
+        ("https apps apple com app store official download", 0),
+        ("https play google com store apps official", 0),
 
         # --- Suspicious / Phishing / Deceptive / Malformed patterns (label = 1) ---
         ("http 192 168 1 1 login verify account", 1),
@@ -170,13 +174,15 @@ def build_ai_feature_text(url: str, page_summary: str = "") -> str:
 
 
 def predict_ai_risk(url: str, page_summary: str = "") -> float:
-    """
-    Returns phishing probability between 0.0 and 1.0 from the ML model.
-    """
     text = build_ai_feature_text(url, page_summary)
     vec = AI_VECTORIZER.transform([text])
     prob_phishing = float(AI_CLASSIFIER.predict_proba(vec)[0][1])
     return round(prob_phishing, 3)
+
+
+def is_trusted_store(hostname: str) -> bool:
+    clean_host = (hostname or '').lower().split(':')[0]
+    return any(clean_host == s or clean_host.endswith('.' + s) for s in TRUSTED_APP_STORES)
 
 
 def resolve_lang(explicit_lang=None) -> str:
@@ -227,7 +233,7 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
     page_summary = f"{title_text} {visible_text}"[:600]
 
     if soup.find('input', {'type': 'password'}):
-        is_official = final_domain.endswith(('.gov.sa', '.edu.sa', '.org.sa', '.com.sa'))
+        is_official = final_domain.endswith(('.gov.sa', '.edu.sa', '.org.sa', '.com.sa')) or is_trusted_store(final_domain)
         if not is_official:
             deductions += 25
             findings.append(msg(
@@ -354,7 +360,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "عنوان IP مباشر بدل اسم نطاق: الروابط المباشرة بأرقام IP شائعة في الصفحات غير الموثوقة أو المؤقتة.",
             "Direct IP address used instead of a domain name: Frequently associated with untrusted or temporary hosts."
         ))
-    elif domain.count('.') >= 3 and not domain.endswith('.sa'):
+    elif domain.count('.') >= 3 and not domain.endswith('.sa') and not is_trusted_store(domain):
         score -= 15
         warnings.append(msg(
             lang,
@@ -363,11 +369,12 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         ))
 
     if not is_ip and any(domain.endswith(tld) for tld in SUSPICIOUS_TLDS):
-        score -= 20
+        deduction = 5 if is_trusted_store(domain) else 20
+        score -= deduction
         warnings.append(msg(
             lang,
-            "امتداد نطاق عالي المخاطر: هذا الامتداد يظهر بكثرة في الروابط المشبوهة؛ تعامل مع محتواه بحذر.",
-            "High-risk top-level domain (TLD): This domain extension is commonly abused in suspicious campaigns."
+            "امتداد نطاق يُستخدم أحياناً في روابط التحويل أو الروابط المشبوهة؛ تعامل مع محتواه بحذر.",
+            "Domain extension sometimes used in redirect or suspicious links; handle with caution."
         ))
 
     if not is_ip:
@@ -420,8 +427,9 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         with HTTP_SESSION.get(url, timeout=(2.0, 3.0), allow_redirects=True, stream=True) as response:
             final_url = response.url
             final_domain = urlparse(final_url).netloc.lower().split(':')[0]
+            trusted_store_involved = is_trusted_store(domain) or is_trusted_store(final_domain)
 
-            if response.status_code >= 400:
+            if response.status_code >= 400 and not trusted_store_involved:
                 score -= 15
                 warnings.append(msg(
                     lang,
@@ -436,7 +444,8 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                     f"Traced across {len(response.history)} hop(s) to: {final_domain}"
                 )
                 if final_domain != domain and not final_domain.endswith('.' + domain):
-                    score -= 20
+                    redirect_deduction = 5 if trusted_store_involved else 20
+                    score -= redirect_deduction
                     warnings.append(msg(
                         lang,
                         f"تغيير النطاق بعد التوجيه: انتقل الرابط من ({domain}) إلى ({final_domain})؛ راجع الوجهة النهائية قبل التفاعل.",
@@ -461,15 +470,16 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                 "SSL/TLS certificate issue: Unable to verify the server's security certificate."
             ))
     except requests.exceptions.RequestException:
-        score -= 15
-        warnings.append(msg(
-            lang,
-            "تعذر إتمام الفحص المباشر لمحتوى الصفحة: قد يكون الخادم بطيئاً أو يقيّد الفحص الآلي؛ تعامل مع الرابط بحذر.",
-            "Could not complete live page inspection: The server may be slow or blocking automated requests; proceed with caution."
-        ))
+        if not is_trusted_store(domain):
+            score -= 15
+            warnings.append(msg(
+                lang,
+                "تعذر إتمام الفحص المباشر لمحتوى الصفحة: قد يكون الخادم بطيئاً أو يقيّد الفحص الآلي؛ تعامل مع الرابط بحذر.",
+                "Could not complete live page inspection: The server may be slow or blocking automated requests; proceed with caution."
+            ))
 
     ai_risk = predict_ai_risk(final_url, page_summary)
-    if ai_risk >= 0.65:
+    if ai_risk >= 0.65 and not is_trusted_store(final_domain):
         ai_deduction = int(round(ai_risk * 25))
         score -= ai_deduction
         warnings.append(msg(
@@ -478,7 +488,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             f"AI risk indicator ({int(ai_risk * 100)}% probability): ML model detected patterns similar to suspicious URLs or pages."
         ))
 
-    if not content_inspected and score > 85:
+    if not content_inspected and score > 85 and not is_trusted_store(final_domain):
         score = 85
 
     score = max(0, min(100, score))
