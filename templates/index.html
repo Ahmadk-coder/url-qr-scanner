@@ -161,7 +161,7 @@
                 </div>
 
                 <div id="urlHint" class="text-xs text-slate-400 leading-relaxed">
-* سيتم تحليل نطاق الرابط، بروتوكول الأمان HTTPS، ومطابقته مع معايير الهيئة الوطنية للأمن السيبراني.
+- سيتم تحليل نطاق الرابط، بروتوكول الأمان HTTPS، ومطابقته مع معايير الهيئة الوطنية للأمن السيبراني.
                 </div>
 
                 <button onclick="processUrlCheck()" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium py-3 rounded-xl transition flex items-center justify-center space-x-2 rtl:space-x-reverse shadow-md shadow-blue-600/20">
@@ -214,7 +214,8 @@
                     <div id="cameraContainer" class="hidden mt-3 relative rounded-xl overflow-hidden bg-black aspect-video">
                         <video id="qrVideo" class="w-full h-full object-cover" playsinline></video>
                         <canvas id="qrCanvas" class="hidden"></canvas>
-                        <div class="absolute inset-0 border-2 border-dashed border-blue-500 m-8 pointer-events-none rounded-lg opacity-60"></div>
+                        <div id="qrTargetBox" class="absolute inset-0 border-2 border-dashed border-blue-400 m-8 pointer-events-none rounded-lg opacity-80 transition-all duration-150"></div>
+                        <div id="qrLockStatus" class="hidden absolute bottom-2 inset-x-3 bg-slate-900/80 text-white text-xs py-1.5 px-3 rounded-lg text-center backdrop-blur-sm"></div>
                     </div>
                 </div>
             </div>
@@ -256,6 +257,8 @@
                 qrUploadTitle: "اضغط هنا لرفع صورة QR Code",
                 qrUploadSub: "يدعم صيغ PNG, JPG, JPEG",
                 qrCamText: "استخدام الكاميرا للمسح المباشر",
+                qrStopCamText: "إيقاف الكاميرا",
+                qrLockingMsg: "ثبّت الكاميرا على الباركود كاملاً... جاري التأكيد",
                 qrLoadingText: "جاري قراءة رمز الـ QR وفحص الرابط المستخرج...",
                 scanAnother: "فحص موقع آخر",
                 visitSite: "زيارة الموقع",
@@ -293,6 +296,8 @@
                 qrUploadTitle: "Click here to upload QR Code image",
                 qrUploadSub: "Supports PNG, JPG, JPEG formats",
                 qrCamText: "Use Camera for Live Scan",
+                qrStopCamText: "Stop Camera",
+                qrLockingMsg: "Hold steady over the full QR code... confirming",
                 qrLoadingText: "Reading QR code and scanning extracted link...",
                 scanAnother: "Scan Another Site",
                 visitSite: "Visit Website",
@@ -312,6 +317,10 @@
         let scanAnimationId = null;
         let lastQrCandidate = '';
         let qrMatchCount = 0;
+        let qrFirstSeenAt = 0;
+
+        const REQUIRED_QR_MATCHES = 5;
+        const MIN_QR_STABLE_MS = 650;
 
         function toggleLanguage() {
             currentLang = currentLang === 'ar' ? 'en' : 'ar';
@@ -344,7 +353,7 @@
             document.getElementById('qrModalSub').innerText = t.qrModalSub;
             document.getElementById('qrUploadTitle').innerText = t.qrUploadTitle;
             document.getElementById('qrUploadSub').innerText = t.qrUploadSub;
-            document.getElementById('qrCamText').innerText = t.qrCamText;
+            document.getElementById('qrCamText').innerText = videoStream ? t.qrStopCamText : t.qrCamText;
             document.getElementById('qrLoadingText').innerText = t.qrLoadingText;
         }
 
@@ -603,14 +612,36 @@
             reader.readAsDataURL(file);
         }
 
+        function resetQrLockState() {
+            lastQrCandidate = '';
+            qrMatchCount = 0;
+            qrFirstSeenAt = 0;
+            const lockEl = document.getElementById('qrLockStatus');
+            const boxEl = document.getElementById('qrTargetBox');
+            if (lockEl) {
+                lockEl.classList.add('hidden');
+                lockEl.textContent = '';
+            }
+            if (boxEl) {
+                boxEl.classList.remove('border-emerald-400', 'border-solid');
+                boxEl.classList.add('border-blue-400', 'border-dashed');
+            }
+        }
+
         function toggleCamera() {
             const container = document.getElementById('cameraContainer');
             const t = i18n[currentLang];
             if (container.classList.contains('hidden')) {
-                lastQrCandidate = '';
-                qrMatchCount = 0;
+                resetQrLockState();
                 container.classList.remove('hidden');
-                navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } })
+                document.getElementById('qrCamText').innerText = t.qrStopCamText;
+                navigator.mediaDevices.getUserMedia({
+                    video: {
+                        facingMode: "environment",
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    }
+                })
                     .then(function (stream) {
                         videoStream = stream;
                         const video = document.getElementById('qrVideo');
@@ -622,39 +653,76 @@
                     .catch(function (err) {
                         alert(t.camError + err.message);
                         container.classList.add('hidden');
+                        document.getElementById('qrCamText').innerText = t.qrCamText;
                     });
             } else {
                 stopCamera();
             }
         }
 
+        function decodeFrameWithFocus(ctx, width, height) {
+            // Focus on the central scan window first so partial/edge codes aren't grabbed prematurely
+            const roiSize = Math.floor(Math.min(width, height) * 0.65);
+            const roiX = Math.floor((width - roiSize) / 2);
+            const roiY = Math.floor((height - roiSize) / 2);
+
+            if (roiSize > 60) {
+                const centerData = ctx.getImageData(roiX, roiY, roiSize, roiSize);
+                const centerCode = jsQR(centerData.data, centerData.width, centerData.height, {
+                    inversionAttempts: "attemptBoth"
+                });
+                if (centerCode && centerCode.data && centerCode.data.trim()) {
+                    return centerCode.data.trim();
+                }
+            }
+
+            const fullData = ctx.getImageData(0, 0, width, height);
+            const fullCode = jsQR(fullData.data, fullData.width, fullData.height, {
+                inversionAttempts: "attemptBoth"
+            });
+            return fullCode && fullCode.data ? fullCode.data.trim() : '';
+        }
+
         function tickQrCamera() {
             const video = document.getElementById('qrVideo');
             const canvas = document.getElementById('qrCanvas');
+            const lockEl = document.getElementById('qrLockStatus');
+            const boxEl = document.getElementById('qrTargetBox');
+            const t = i18n[currentLang];
 
             if (!videoStream) return;
 
-            if (video && video.readyState === video.HAVE_ENOUGH_DATA) {
+            if (video && video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth && video.videoHeight) {
                 canvas.height = video.videoHeight;
                 canvas.width = video.videoWidth;
-                const ctx = canvas.getContext('2d');
+                const ctx = canvas.getContext('2d', { willReadFrequently: true });
                 ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                const code = jsQR(imageData.data, imageData.width, imageData.height, {
-                    inversionAttempts: "attemptBoth"
-                });
+                const rawData = decodeFrameWithFocus(ctx, canvas.width, canvas.height);
+                const now = performance.now();
 
-                const rawData = code && code.data ? code.data.trim() : '';
                 if (rawData) {
                     if (rawData === lastQrCandidate) {
                         qrMatchCount += 1;
                     } else {
                         lastQrCandidate = rawData;
                         qrMatchCount = 1;
+                        qrFirstSeenAt = now;
                     }
 
-                    if (qrMatchCount >= 3) {
+                    const elapsedMs = now - qrFirstSeenAt;
+                    const progressPct = Math.min(100, Math.round((qrMatchCount / REQUIRED_QR_MATCHES) * 100));
+
+                    if (lockEl) {
+                        lockEl.classList.remove('hidden');
+                        lockEl.textContent = `${t.qrLockingMsg} (${progressPct}%)`;
+                    }
+                    if (boxEl) {
+                        boxEl.classList.remove('border-blue-400', 'border-dashed');
+                        boxEl.classList.add('border-emerald-400', 'border-solid');
+                    }
+
+                    if (qrMatchCount >= REQUIRED_QR_MATCHES && elapsedMs >= MIN_QR_STABLE_MS) {
                         const extractedUrl = lastQrCandidate;
                         stopCamera();
                         document.getElementById('qrInputForm').classList.add('hidden');
@@ -663,16 +731,14 @@
                         return;
                     }
                 } else {
-                    lastQrCandidate = '';
-                    qrMatchCount = 0;
+                    resetQrLockState();
                 }
             }
             scanAnimationId = requestAnimationFrame(tickQrCamera);
         }
 
         function stopCamera() {
-            lastQrCandidate = '';
-            qrMatchCount = 0;
+            resetQrLockState();
             if (scanAnimationId) {
                 cancelAnimationFrame(scanAnimationId);
                 scanAnimationId = null;
@@ -683,6 +749,10 @@
             }
             const container = document.getElementById('cameraContainer');
             if (container) container.classList.add('hidden');
+            const camText = document.getElementById('qrCamText');
+            if (camText && i18n[currentLang]) {
+                camText.innerText = i18n[currentLang].qrCamText;
+            }
         }
 
         function escapeHtml(string) {
