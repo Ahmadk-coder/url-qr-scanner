@@ -7,6 +7,9 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image
 from pyzbar import pyzbar
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import FeatureUnion
 
 app = Flask(__name__)
 
@@ -46,6 +49,134 @@ SUSPICIOUS_CONTENT_KEYWORDS = (
 IP_PATTERN = re.compile(r'^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')
 BROKEN_PERCENT_ENCODING = re.compile(r'%(?![0-9A-Fa-f]{2})')
 MAX_HTML_BYTES = 150 * 1024
+
+
+def build_url_ai_model():
+    """
+    Expanded ML classifier (Word + Char TF-IDF + Logistic Regression) trained
+    on diverse safe vs. suspicious/phishing URL & page patterns.
+    """
+    training_samples = [
+        # --- Safe / Legitimate patterns (label = 0) ---
+        ("https ksu edu sa home university portal", 0),
+        ("https www ksu edu sa admissions students", 0),
+        ("https absher gov sa portal login services", 0),
+        ("https www absher gov sa individuals main", 0),
+        ("https nafath gov sa app authentication", 0),
+        ("https www moe gov sa education services", 0),
+        ("https www moh gov sa health awareness", 0),
+        ("https zatca gov sa taxes e-invoicing", 0),
+        ("https www stc com sa personal fiber", 0),
+        ("https www alrajhibank com sa accounts cards", 0),
+        ("https www alahli com personal banking", 0),
+        ("https www bankalinma com retail services", 0),
+        ("https www riyadbank com personal", 0),
+        ("https www aramco com sustainability energy", 0),
+        ("https www google com search web", 0),
+        ("https developer google com docs security", 0),
+        ("https github com open source repository", 0),
+        ("https docs python org 3 library", 0),
+        ("https learn microsoft com en-us security", 0),
+        ("https www wikipedia org wiki cybersecurity", 0),
+        ("https www cloudflare com learning security", 0),
+        ("https owasp org www-project-top-ten", 0),
+        ("https www un org en global issues", 0),
+        ("https www who int health topics", 0),
+        ("https www bbc com news technology", 0),
+        ("https www reuters com technology", 0),
+        ("https www nature com articles", 0),
+        ("https stackoverflow com questions python", 0),
+        ("https pypi org project flask", 0),
+        ("https render com docs deploy", 0),
+        ("https arabicv com articles career advice resume tips", 0),
+        ("https www arabicv com jobs career guide", 0),
+        ("https example org clean page information", 0),
+        ("https portal gov sa official announcements", 0),
+        ("https services edu sa academic calendar", 0),
+        ("https library ksu edu sa digital catalog", 0),
+        ("https support apple com security", 0),
+        ("https support google com accounts answer", 0),
+        ("https www linkedin com learning topics", 0),
+        ("https www coursera org courses cybersecurity", 0),
+
+        # --- Suspicious / Phishing / Deceptive / Malformed patterns (label = 1) ---
+        ("http 192 168 1 1 login verify account", 1),
+        ("http 185 220 101 4 update security token", 1),
+        ("https absher-verify xyz login password reset", 1),
+        ("https absher-update online confirm national id", 1),
+        ("https nafath-login top verify mobile app", 1),
+        ("https nafath-security site urgent validation", 1),
+        ("https alrajhi-update club confirm card pin", 1),
+        ("https stc-billing info pay overdue invoice now", 1),
+        ("https zatca-refund click claim tax refund", 1),
+        ("https aramco-bonus link free reward claim", 1),
+        ("http bit ly free prize claim reward now", 1),
+        ("https tinyurl com urgent account unlock", 1),
+        ("https me-qr com scan menu payment redirect", 1),
+        ("https cutt ly claim gift card today", 1),
+        ("https xn-- punycode account suspended urgent", 1),
+        ("https xn--80ak6aa92e com login verify", 1),
+        ("https download free update apk exe setup", 1),
+        ("http install android security patch apk", 1),
+        ("https windows update tool exe download", 1),
+        ("https archive invoice document zip exe", 1),
+        ("http account update payment card required", 1),
+        ("https verify your account immediately suspended", 1),
+        ("https confirm password billing failed action required", 1),
+        ("https تحديث البيانات توثيق الحساب عاجل", 1),
+        ("https إيقاف الحساب تحديث البطاقة البنكية", 1),
+        ("https جائزة مجانية اربح الآن اضغط هنا", 1),
+        ("https login redirect token session verify external", 1),
+        ("https broken encoding %d9 %88 %d8 query malformed", 1),
+        ("https suspicious online click claim gift now", 1),
+        ("https free nitro steam gift claim login", 1),
+        ("https netflix payment declined update billing", 1),
+        ("https paypal resolution center limit restored", 1),
+        ("https dhl parcel delivery fee customs payment", 1),
+        ("https saudi post spl delivery address update", 1),
+        ("https webmail login session expired enter password", 1),
+        ("https secure-auth token redirect phishing lure", 1),
+        ("https fake-bank portal credentials harvest", 1),
+        ("https prize-winner claim reward credit card", 1),
+        ("https urgent-notice account locked verify identity", 1),
+        ("https suspicious-redirect external form submit", 1),
+    ]
+
+    texts = [x[0] for x in training_samples]
+    labels = [x[1] for x in training_samples]
+
+    vectorizer = FeatureUnion([
+        ('word_tfidf', TfidfVectorizer(ngram_range=(1, 2), lowercase=True, sublinear_tf=True)),
+        ('char_tfidf', TfidfVectorizer(analyzer='char_wb', ngram_range=(3, 5), lowercase=True, sublinear_tf=True)),
+    ])
+    features = vectorizer.fit_transform(texts)
+
+    classifier = LogisticRegression(max_iter=1000, C=1.5, random_state=42)
+    classifier.fit(features, labels)
+    return vectorizer, classifier
+
+
+AI_VECTORIZER, AI_CLASSIFIER = build_url_ai_model()
+
+
+def build_ai_feature_text(url: str, page_summary: str = "") -> str:
+    parsed = urlparse(url)
+    tokens = re.findall(r'[a-zA-Z0-9\u0600-\u06FF]+|xn--|%[0-9a-fA-F]{0,2}', url.lower())
+    host_parts = parsed.netloc.lower().replace('.', ' ').replace('-', ' ')
+    path_parts = parsed.path.lower().replace('/', ' ').replace('-', ' ').replace('_', ' ')
+    query_parts = parsed.query.lower().replace('&', ' ').replace('=', ' ').replace('%', ' ')
+    combined = f"{parsed.scheme} {host_parts} {path_parts} {query_parts} {' '.join(tokens)} {page_summary.lower()}"
+    return combined.strip()
+
+
+def predict_ai_risk(url: str, page_summary: str = "") -> float:
+    """
+    Returns phishing probability between 0.0 and 1.0 from the ML model.
+    """
+    text = build_ai_feature_text(url, page_summary)
+    vec = AI_VECTORIZER.transform([text])
+    prob_phishing = float(AI_CLASSIFIER.predict_proba(vec)[0][1])
+    return round(prob_phishing, 3)
 
 
 def resolve_lang(explicit_lang=None) -> str:
@@ -90,6 +221,10 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
     deductions = 0
     findings = []
     soup = BeautifulSoup(html_content, 'html.parser')
+
+    title_text = soup.title.string.strip() if soup.title and soup.title.string else ""
+    visible_text = ' '.join(list(soup.stripped_strings)[:80])
+    page_summary = f"{title_text} {visible_text}"[:600]
 
     if soup.find('input', {'type': 'password'}):
         is_official = final_domain.endswith(('.gov.sa', '.edu.sa', '.org.sa', '.com.sa'))
@@ -145,8 +280,8 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
             "Automatic Meta Refresh redirect: The page automatically redirects visitors to another destination."
         ))
 
-    visible_text = ' '.join(soup.stripped_strings).lower()
-    if visible_text and any(kw in visible_text for kw in SUSPICIOUS_CONTENT_KEYWORDS):
+    lower_text = visible_text.lower()
+    if lower_text and any(kw in lower_text for kw in SUSPICIOUS_CONTENT_KEYWORDS):
         deductions += 20
         findings.append(msg(
             lang,
@@ -154,13 +289,14 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
             "Suspicious page text: Detected phrasing commonly associated with phishing or urgent verification prompts."
         ))
 
-    return deductions, findings
+    return deductions, findings, page_summary
 
 
 def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     score = 100
     warnings = []
     content_inspected = False
+    page_summary = ""
 
     url = normalize_url(raw_url)
     decoded_url = unquote(url)
@@ -311,7 +447,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             if 'text/html' in content_type.lower():
                 raw_html = response.raw.read(MAX_HTML_BYTES, decode_content=True)
                 html_text = raw_html.decode(response.encoding or 'utf-8', errors='ignore')
-                sandbox_deductions, sandbox_findings = analyze_html_sandbox(html_text, final_domain, lang)
+                sandbox_deductions, sandbox_findings, page_summary = analyze_html_sandbox(html_text, final_domain, lang)
                 score -= sandbox_deductions
                 warnings.extend(sandbox_findings)
                 content_inspected = True
@@ -332,6 +468,16 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "Could not complete live page inspection: The server may be slow or blocking automated requests; proceed with caution."
         ))
 
+    ai_risk = predict_ai_risk(final_url, page_summary)
+    if ai_risk >= 0.65:
+        ai_deduction = int(round(ai_risk * 25))
+        score -= ai_deduction
+        warnings.append(msg(
+            lang,
+            f"مؤشر ذكاء اصطناعي (احتمالية خطورة {int(ai_risk * 100)}%): رصد نموذج التعلم الآلي أنماطاً قريبة من الروابط أو الصفحات المشبوهة.",
+            f"AI risk indicator ({int(ai_risk * 100)}% probability): ML model detected patterns similar to suspicious URLs or pages."
+        ))
+
     if not content_inspected and score > 85:
         score = 85
 
@@ -347,8 +493,8 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     if not warnings:
         warnings.append(msg(
             lang,
-            "لا توجد مؤشرات خطورة واضحة في الفحص الهيكلي أو السلوكي؛ مع ذلك يُنصح دائماً بالتحقق من مصدر الرابط قبل إدخال أي بيانات.",
-            "No obvious structural or behavioral risk indicators were detected; however, always verify the source before entering sensitive data."
+            "لا توجد مؤشرات خطورة واضحة في الفحص الهيكلي أو السلوكي أو نموذج الذكاء الاصطناعي؛ مع ذلك يُنصح دائماً بالتحقق من مصدر الرابط قبل إدخال أي بيانات.",
+            "No obvious structural, behavioral, or AI risk indicators were detected; however, always verify the source before entering sensitive data."
         ))
 
     return score, status, warnings, final_url, redirect_info
