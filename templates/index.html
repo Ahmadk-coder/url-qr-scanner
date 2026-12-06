@@ -413,7 +413,8 @@
             
             const score = typeof data === 'object' && data.score !== undefined ? data.score : 100;
             const warnings = typeof data === 'object' && data.warnings ? data.warnings : [];
-            const isSafe = score >= 50;
+            const canVisit = score >= 80;
+            const safeHref = /^https?:\/\//i.test(link) ? link : `https://${link}`;
 
             let verdictTitle;
             if (score >= 80) {
@@ -502,7 +503,7 @@
 
                     <div class="flex gap-2">
                         <button onclick="resetForms()" class="w-full ${themeClass.btn} py-2.5 rounded-xl text-sm font-medium transition">${escapeHtml(t.scanAnother)}</button>
-                        ${isSafe ? `<a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" class="w-full border ${themeClass.visitBtn} py-2.5 rounded-xl text-sm font-medium transition flex items-center justify-center space-x-1 rtl:space-x-reverse">
+                        ${canVisit ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="w-full border ${themeClass.visitBtn} py-2.5 rounded-xl text-sm font-medium transition flex items-center justify-center space-x-1 rtl:space-x-reverse">
                             <span>${escapeHtml(t.visitSite)}</span>
                             <i class="fa-solid fa-up-right-from-square text-xs"></i>
                         </a>` : ''}
