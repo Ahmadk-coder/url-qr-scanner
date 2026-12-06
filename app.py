@@ -76,7 +76,7 @@ ATTACK_SIGNATURES = {
             'login', 'signin', 'sign-in', 'verify-account', 'update-kyc',
             'account-suspended', 'unlock-account', 'urgent-verify', 'password', 'otp'
         ),
-        'ar_label': 'تصيد وسحب بيانات دخول (Credential Harvesting)',
+        'ar_label': 'تصيد وسحب بيانات دخول',
         'en_label': 'Credential Harvesting / Phishing'
     },
     'Fake Reward / Scam Bait': {
@@ -84,12 +84,12 @@ ATTACK_SIGNATURES = {
             'free-gift', 'claim-reward', 'bonus', 'win-prize', 'gift-card',
             'tax-refund', 'violation-pay', 'mokhalafa', 'wallet-connect'
         ),
-        'ar_label': 'استدراج احتيالي أو جوائز/مخالفات وهمية (Scam Bait)',
+        'ar_label': 'استدراج أو عروض وهمية',
         'en_label': 'Scam Bait / Fraudulent Offer'
     },
     'Malicious Payload / Dropper': {
         'keywords': ('.exe', '.apk', '.scr', '.bat', '.cmd', '.vbs', '.ps1', '.msi'),
-        'ar_label': 'توزيع ملفات أو برمجيات مشبوهة (Malicious Dropper)',
+        'ar_label': 'تحميل ملفات مشبوهة',
         'en_label': 'Suspicious File / Dropper'
     }
 }
@@ -102,8 +102,7 @@ MAX_HTML_BYTES = 150 * 1024
 
 class SelfLearningAIEngine:
     """
-    Self-learning AI module that inspects page content, classifies attack patterns
-    and local entities, and updates its learned memory across scans.
+    Background self-learning memory across scans.
     """
     def __init__(self, memory_path: str):
         self.memory_path = memory_path
@@ -113,8 +112,7 @@ class SelfLearningAIEngine:
         return {
             'total_scans': 0,
             'learned_domains': {},
-            'attack_counts': {},
-            'learned_keywords': {}
+            'attack_counts': {}
         }
 
     def _load_state(self):
@@ -138,7 +136,6 @@ class SelfLearningAIEngine:
             with open(self.memory_path, 'w', encoding='utf-8') as f:
                 json.dump(self.state, f, ensure_ascii=False, indent=2)
         except Exception:
-            # Safe fallback on read-only or ephemeral cloud environments
             pass
 
     def record_and_learn(self, domain: str, url: str, score: int, detected_attacks: list, entity_type: str):
@@ -248,10 +245,8 @@ def get_registered_label(hostname: str) -> str:
 
 def inspect_page_with_ai(url: str, domain: str, path_lower: str, query_lower: str, html_text: str, entity_type: str, lang: str = 'ar'):
     """
-    AI Content & Attack Analyzer:
-    Inspects URL structure + fetched page HTML to detect attack types,
-    recognize local/official entities, and produce an honest AI assessment
-    aligned with the actual security findings.
+    Inspects URL & fetched page content for attack patterns and entity cues
+    without adding noisy wording to the UI.
     """
     ai_deductions = 0
     ai_notes = []
@@ -259,9 +254,8 @@ def inspect_page_with_ai(url: str, domain: str, path_lower: str, query_lower: st
 
     is_trusted_local = entity_type in ('government', 'banking', 'local_entity', 'app_store')
     combined_url = f"{domain}{path_lower}?{query_lower}".lower()
-
-    # 1. Check attack signatures across URL & page content
     lower_html = html_text.lower() if html_text else ''
+
     for atk_key, spec in ATTACK_SIGNATURES.items():
         matched = [kw for kw in spec['keywords'] if kw in combined_url]
         if not matched and lower_html:
@@ -273,71 +267,38 @@ def inspect_page_with_ai(url: str, domain: str, path_lower: str, query_lower: st
             label = spec['en_label'] if lang == 'en' else spec['ar_label']
             ai_notes.append(msg(
                 lang,
-                f"الذكاء الاصطناعي — رصد نمط هجوم محتمل ({label}): ظهرت مؤشرات مرتبطة بـ ({', '.join(matched[:3])}).",
-                f"AI Threat Detection ({label}): Indicators matching ({', '.join(matched[:3])}) were observed."
+                f"مؤشر ({label}): الرابط أو الصفحة تحتوي على كلمات شائعة في الاستدراج أو التصيد؛ تحقق من مصدر الرابط.",
+                f"Threat indicator ({label}): URL or page contains common phishing/scam terms; verify the source."
             ))
 
-    # 2. Page DOM/content inspection after fetching the site
-    external_links_count = 0
-    has_login_form = False
-    page_title = ''
-    if html_text:
+    if html_text and not is_trusted_local:
         soup = BeautifulSoup(html_text, 'html.parser')
-        title_tag = soup.find('title')
-        if title_tag and title_tag.string:
-            page_title = title_tag.string.strip()[:80]
-
         has_password_input = bool(soup.find('input', {'type': 'password'}))
         has_otp_cue = ('otp' in lower_html or 'رمز التحقق' in html_text or 'verification code' in lower_html)
-        if has_password_input and has_otp_cue and not is_trusted_local:
+        if has_password_input and has_otp_cue:
             if 'Credential Harvesting / Phishing' not in detected_attacks:
                 detected_attacks.append('Credential Harvesting / Phishing')
             ai_deductions += 20
             ai_notes.append(msg(
                 lang,
-                "الذكاء الاصطناعي — تحليل محتوى الصفحة: الصفحة تحتوي على حقول دخول ورموز تحقق خارج نطاق محلي/رسمي معروف.",
-                "AI Page Inspection: The fetched page combines login/password fields with verification cues outside a known local/official domain."
+                "طلب بيانات دخول ورمز تحقق: الصفحة تطلب بيانات حساسة خارج جهة رسمية أو محلية معروفة.",
+                "Credential and verification prompt: Page asks for sensitive login/OTP data outside a known official or local site."
             ))
 
+        external_links_count = 0
         for link_tag in soup.find_all('a', href=True):
-            href = link_tag['href'].strip()
-            abs_href = urljoin(url, href)
+            abs_href = urljoin(url, link_tag['href'].strip())
             link_host = urlparse(abs_href).netloc.lower().split(':')[0]
             if link_host and link_host != domain and not link_host.endswith('.' + domain):
                 external_links_count += 1
 
-        if external_links_count >= 25 and not is_trusted_local:
+        if external_links_count >= 25:
             ai_deductions += 10
             ai_notes.append(msg(
                 lang,
-                f"الذكاء الاصطناعي — روابط خارجية كثيرة: تم رصد {external_links_count} رابطاً خارجياً داخل محتوى الصفحة.",
-                f"AI Page Inspection: Detected {external_links_count} external links inside the page content."
+                f"روابط خارجية كثيرة ({external_links_count}): الصفحة تحتوي على عدد كبير من الروابط الخارجية.",
+                f"Many external links ({external_links_count}): Page contains a high number of external links."
             ))
-
-    # 3. Local entity recognition note
-    entity_names = {
-        'government': ('جهة حكومية محلية', 'Local Government Entity'),
-        'banking': ('جهة بنكية/مالية محلية', 'Local Banking/Financial Entity'),
-        'local_entity': ('جهة محلية معتمدة', 'Recognized Local Entity'),
-        'app_store': ('متجر تطبيقات رسمي', 'Official App Store'),
-        'general': ('نطاق عام', 'General Domain')
-    }
-    ent_ar, ent_en = entity_names.get(entity_type, entity_names['general'])
-
-    if html_text:
-        title_info_ar = f" (العنوان: {page_title})" if page_title else ""
-        title_info_en = f" (Title: {page_title})" if page_title else ""
-        ai_notes.append(msg(
-            lang,
-            f"الذكاء الاصطناعي — فحص الموقع وتصنيف الجهة: تم الدخول وفحص محتوى الصفحة؛ التصنيف: {ent_ar}{title_info_ar}.",
-            f"AI Site Inspection & Entity Classification: Fetched and inspected page content; Category: {ent_en}{title_info_en}."
-        ))
-    else:
-        ai_notes.append(msg(
-            lang,
-            f"الذكاء الاصطناعي — تصنيف الجهة: التصنيف الحالي للرابط هو ({ent_ar}).",
-            f"AI Entity Classification: Current entity classification is ({ent_en})."
-        ))
 
     return ai_deductions, ai_notes, detected_attacks
 
@@ -352,16 +313,14 @@ def analyze_html_sandbox(html_content: str, final_domain: str, entity_type: str,
     soup = BeautifulSoup(html_content, 'html.parser')
     is_official = entity_type in ('government', 'banking', 'local_entity', 'app_store') or final_domain.endswith(('.edu.sa', '.org.sa', '.com.sa'))
 
-    # 1. Password fields on non-official domains
     if soup.find('input', {'type': 'password'}) and not is_official:
         deductions += 25
         findings.append(msg(
             lang,
-            "حقل كلمة مرور على نطاق عام: الصفحة تطلب كلمة مرور خارج نطاق رسمي معروف؛ لا تدخل بيانات حساسة إلا بعد التحقق من مصدر الرابط.",
-            "Password field on generic domain: This page requests a password outside a verified official domain; avoid entering credentials unless trusted."
+            "حقل كلمة مرور على نطاق عام: لا تدخل بيانات حساسة إلا بعد التحقق من مصدر الرابط.",
+            "Password field on generic domain: Avoid entering sensitive credentials unless the source is verified."
         ))
 
-    # 2. Forms submitting to a different external domain
     for form in soup.find_all('form'):
         action = form.get('action', '').strip()
         if action.startswith(('http://', 'https://')):
@@ -370,43 +329,40 @@ def analyze_html_sandbox(html_content: str, final_domain: str, entity_type: str,
                 deductions += 35
                 findings.append(msg(
                     lang,
-                    f"إرسال بيانات لنطاق خارجي ({action_domain}): النموذج يرسل المدخلات لخادم مختلف عن نطاق الصفحة؛ تجنب إدخال أي بيانات هنا.",
-                    f"External form submission ({action_domain}): Form data is sent to a different external domain; do not submit sensitive details."
+                    f"إرسال بيانات لنطاق خارجي ({action_domain}): النموذج يرسل البيانات لخادم مختلف عن نطاق الصفحة.",
+                    f"External form submission ({action_domain}): Form sends data to a different domain."
                 ))
                 break
 
-    # 3. Hidden iframes
     for iframe in soup.find_all('iframe'):
         style = iframe.get('style', '').replace(' ', '').lower()
         if 'display:none' in style or 'visibility:hidden' in style or iframe.get('width') == '0' or iframe.get('height') == '0':
             deductions += 25
             findings.append(msg(
                 lang,
-                "إطار مخفي (Hidden Iframe): توجد نافذة مضمنة مخفية داخل الصفحة قد تُستخدم للتحميل أو التتبع الخفي.",
-                "Hidden Iframe detected: An invisible embedded frame was found in the page structure."
+                "إطار مخفي داخل الصفحة: قد يُستخدم للتحميل أو التتبع الخفي.",
+                "Hidden iframe detected: May be used for hidden loading or tracking."
             ))
             break
 
-    # 4. Obfuscated inline scripts
     for script in soup.find_all('script'):
         script_text = script.string or ''
         if any(pattern in script_text for pattern in ('eval(atob(', 'String.fromCharCode(', 'unescape(')):
             deductions += 25
             findings.append(msg(
                 lang,
-                "كود جافا سكريبت مموه: الصفحة تحتوي على دوال فك تشفير/تمويه شائعة في إخفاء السلوك البرمجي.",
-                "Obfuscated JavaScript detected: The page contains encoding/obfuscation patterns often used to conceal script behavior."
+                "كود برمجي مموه في الصفحة: يحتوي على أنماط إخفاء شائعة في الروابط المشبوهة.",
+                "Obfuscated script detected: Contains encoding patterns common in suspicious pages."
             ))
             break
 
-    # 5. Meta refresh auto-redirect
     meta_refresh = soup.find('meta', attrs={'http-equiv': re.compile(r'^refresh$', re.I)})
     if meta_refresh and 'url=' in meta_refresh.get('content', '').lower():
         deductions += 20
         findings.append(msg(
             lang,
-            "إعادة توجيه تلقائية (Meta Refresh): الصفحة تحوّل المستخدم تلقائياً إلى وجهة أخرى.",
-            "Automatic Meta Refresh redirect: The page automatically redirects visitors to another destination."
+            "إعادة توجيه تلقائية: الصفحة تحوّلك تلقائياً إلى رابط آخر.",
+            "Automatic redirect: The page redirects automatically to another destination."
         ))
 
     return deductions, findings
@@ -414,7 +370,7 @@ def analyze_html_sandbox(html_content: str, final_domain: str, entity_type: str,
 
 def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     """
-    Integrated Multi-Layer Risk Scoring + Page Inspection + Self-Learning AI.
+    Multi-Layer Risk Scoring + Page Inspection + Background Self-Learning.
     """
     score = 100
     warnings = []
@@ -439,55 +395,53 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     source_entity = classify_local_entity(domain)
     is_trusted_source = source_entity in ('government', 'banking', 'local_entity', 'app_store')
 
-    # 1. Lexical & structural checks
     if path_lower.endswith(DANGEROUS_FILE_EXTS):
         score -= 40
         warnings.append(msg(
             lang,
-            "ملف قابل للتنفيذ أو مضغوط مباشرة: لا تشغّل الملف بعد تحميله إلا إذا كنت واثقاً تماماً من مصدره.",
-            "Direct executable or archive file: Do not run downloaded files unless you completely trust the source."
+            "ملف قابل للتنفيذ أو مضغوط مباشرة: لا تشغّل الملف إلا إذا كنت واثقاً من مصدره.",
+            "Direct executable or archive file: Do not run unless you trust the source."
         ))
 
     if '@' in decoded_url:
         score -= 35
         warnings.append(msg(
             lang,
-            "وجود رمز (@) في الرابط: يُستخدم أحياناً للتمويه وإيهام المستخدم بنطاق مختلف عن الوجهة الفعلية.",
-            "Deceptive '@' symbol in URL: Often used to obscure the actual destination domain."
+            "وجود رمز (@) في الرابط: يُستخدم أحياناً للتمويه وإخفاء الوجهة الفعلية.",
+            "Deceptive '@' symbol in URL: Often used to mask the real destination."
         ))
 
     if has_punycode(decoded_url):
         score -= 35
         warnings.append(msg(
             lang,
-            "ترميز Punycode (xn--): قد يُستخدم لتقليد حروف متشابهة بصرياً؛ تحقق من عنوان الموقع يدوياً.",
-            "Punycode encoding (xn--): May be used for homograph domain spoofing; verify the domain carefully."
+            "ترميز Punycode (xn--): قد يُستخدم لتقليد حروف متشابهة بصرياً.",
+            "Punycode encoding (xn--): May be used for lookalike domains."
         ))
 
     if is_ip:
         score -= 40
         warnings.append(msg(
             lang,
-            "عنوان IP مباشر بدل اسم نطاق: الروابط المباشرة بأرقام IP شائعة في الصفحات غير الموثوقة أو المؤقتة.",
-            "Direct IP address used instead of a domain name: Frequently associated with untrusted or temporary hosts."
+            "عنوان IP مباشر بدل اسم نطاق: شائع في الصفحات غير الموثوقة أو المؤقتة.",
+            "Direct IP address instead of a domain name: Common in untrusted or temporary hosts."
         ))
     elif domain.count('.') >= 3 and not domain.endswith('.sa') and not is_trusted_source:
         score -= 15
         warnings.append(msg(
             lang,
-            "نطاقات فرعية متعددة: كثرة النطاقات الفرعية قد تُستخدم لإخفاء النطاق الأساسي.",
-            "Multiple subdomains detected: Excessive subdomains may be used to mask the primary domain."
+            "نطاقات فرعية متعددة: قد تُستخدم لإخفاء النطاق الأساسي.",
+            "Multiple subdomains: May be used to mask the main domain."
         ))
 
     if not is_ip and not is_trusted_source and any(domain.endswith(tld) for tld in SUSPICIOUS_TLDS):
         score -= 20
         warnings.append(msg(
             lang,
-            "امتداد نطاق عالي المخاطر: هذا الامتداد يظهر بكثرة في الروابط المشبوهة؛ تعامل مع محتواه بحذر.",
-            "High-risk top-level domain (TLD): This domain extension is commonly abused in suspicious campaigns."
+            "امتداد نطاق عالي المخاطر: يظهر بكثرة في الروابط المشبوهة.",
+            "High-risk domain extension: Commonly seen in suspicious links."
         ))
 
-    # 2. Brand impersonation check
     if not is_ip and not is_trusted_source:
         reg_label = get_registered_label(domain)
         for brand, expected_suffix in KNOWN_BRANDS.items():
@@ -495,27 +449,25 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                 score -= 45
                 warnings.append(msg(
                     lang,
-                    f"احتمال انتحال جهة ({brand}): النطاق لا ينتهي بالامتداد المتوقع ({expected_suffix})؛ افتح الموقع الرسمي مباشرة من المتصفح.",
-                    f"Potential brand impersonation ({brand}): Domain does not end with the official suffix ({expected_suffix})."
+                    f"احتمال انتحال جهة ({brand}): النطاق لا ينتهي بالامتداد المتوقع ({expected_suffix}).",
+                    f"Possible brand impersonation ({brand}): Domain does not end with ({expected_suffix})."
                 ))
 
-    # 3. Shortener check
     is_shortener = any(domain == s or domain.endswith('.' + s) for s in SHORTENER_DOMAINS)
     if is_shortener:
         score -= 15
         warnings.append(msg(
             lang,
-            "رابط مختصر: الوجهة النهائية مخفية خلف خدمة اختصار؛ تأكد من موثوقية مرسل الرابط.",
-            "Shortened URL: The final destination is hidden behind a URL shortener; verify the sender."
+            "رابط مختصر: الوجهة النهائية مخفية خلف رابط مختصر.",
+            "Shortened URL: Final destination is hidden behind a shortener."
         ))
 
-    # 4. DNS check
     if not check_dns_resolution(domain):
         score -= 35
         warnings.append(msg(
             lang,
-            "تعذر حل اسم النطاق عبر DNS: النطاق قد يكون غير مسجل أو معطلاً أو كُتب بشكل خاطئ.",
-            "DNS resolution failed: The domain may be unregistered, inactive, or mistyped."
+            "تعذر الوصول للنطاق (DNS): النطاق قد يكون غير مسجل أو مكتوباً بشكل خاطئ.",
+            "DNS lookup failed: Domain may be unregistered or mistyped."
         ))
         score = max(0, min(100, score))
         AI_ENGINE.record_and_learn(domain, url, score, ['DNS Unreachable'], source_entity)
@@ -530,11 +482,10 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         score -= 35
         warnings.append(msg(
             lang,
-            "اتصال غير مشفر (HTTP): البيانات المرسلة لا تمر عبر HTTPS؛ لا تدخل كلمات مرور أو بيانات بنكية.",
-            "Unencrypted HTTP connection: Traffic is not protected by HTTPS; never enter passwords or sensitive data."
+            "اتصال غير مشفر (HTTP): لا تدخل كلمات مرور أو بيانات حساسة.",
+            "Unencrypted HTTP connection: Do not enter passwords or sensitive data."
         ))
 
-    # 5. Fetch site, trace redirects, and run HTML Sandbox
     redirect_info = msg(lang, "مباشر (لا توجد إعادة توجيه)", "Direct (No redirects)")
     final_url = url
     final_domain = domain
@@ -563,8 +514,8 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                     score -= 20
                     warnings.append(msg(
                         lang,
-                        f"تغيير النطاق بعد التوجيه: انتقل الرابط من ({domain}) إلى ({final_domain})؛ راجع الوجهة النهائية قبل التفاعل.",
-                        f"Cross-domain redirect detected: Redirected from ({domain}) to ({final_domain}); verify the final destination."
+                        f"تغيير النطاق بعد التوجيه: انتقل من ({domain}) إلى ({final_domain}).",
+                        f"Redirected to another domain: Moved from ({domain}) to ({final_domain})."
                     ))
 
             content_type = response.headers.get('Content-Type', '')
@@ -581,8 +532,8 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             score -= 25
             warnings.append(msg(
                 lang,
-                "مشكلة في شهادة SSL/TLS: تعذر التحقق من شهادة الأمان للخادم؛ يُنصح بعدم متابعة العمليات الحساسة.",
-                "SSL/TLS certificate issue: Unable to verify the server's security certificate."
+                "مشكلة في شهادة الأمان (SSL): يُنصح بعدم متابعة العمليات الحساسة.",
+                "SSL certificate issue: Avoid proceeding with sensitive actions."
             ))
     except requests.exceptions.RequestException:
         pass
@@ -595,13 +546,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     warnings.extend(ai_notes)
 
     score = max(0, min(100, score))
-
-    scans_count, avg_score = AI_ENGINE.record_and_learn(final_domain, final_url, score, detected_attacks, final_entity)
-    warnings.append(msg(
-        lang,
-        f"الذكاء الاصطناعي — التعلم الذاتي: تم تحديث سجل النطاق ({scans_count} فحص، متوسط الأمان {avg_score}%؛ إجمالي فحوصات النظام {AI_ENGINE.state['total_scans']}).",
-        f"AI Self-Learning: Updated domain memory ({scans_count} scan(s), avg score {avg_score}%; total system scans {AI_ENGINE.state['total_scans']})."
-    ))
+    AI_ENGINE.record_and_learn(final_domain, final_url, score, detected_attacks, final_entity)
 
     if score >= 80:
         status = msg(lang, "الموقع يبدو آمن", "The website appears safe")
