@@ -81,8 +81,8 @@ LOCAL_ENTITIES_DOMAINS = {
 ATTACK_SIGNATURES = {
     'Credential Harvesting / Phishing': {
         'keywords': (
-            'login', 'signin', 'sign-in', 'verify-account', 'update-kyc',
-            'account-suspended', 'unlock-account', 'urgent-verify', 'password', 'otp'
+            'verify-account', 'update-kyc', 'account-suspended',
+            'unlock-account', 'urgent-verify', 'password', 'otp'
         ),
         'ar_label': 'تصيد وسحب بيانات دخول',
         'en_label': 'Credential Harvesting / Phishing'
@@ -255,8 +255,7 @@ def get_registered_label(hostname: str) -> str:
 
 def inspect_page_with_ai(url: str, domain: str, path_lower: str, query_lower: str, html_text: str, entity_type: str, lang: str = 'ar'):
     """
-    Inspects URL & fetched page content for attack patterns and entity cues
-    without adding noisy wording to the UI.
+    Inspects URL & fetched page content for real attack patterns.
     """
     ai_deductions = 0
     ai_notes = []
@@ -268,17 +267,14 @@ def inspect_page_with_ai(url: str, domain: str, path_lower: str, query_lower: st
 
     for atk_key, spec in ATTACK_SIGNATURES.items():
         matched = [kw for kw in spec['keywords'] if kw in combined_url]
-        if not matched and lower_html:
-            matched = [kw for kw in spec['keywords'] if kw in lower_html and len(kw) >= 6]
-
         if matched and not is_trusted_local:
             detected_attacks.append(atk_key)
-            ai_deductions += 20
+            ai_deductions += 25
             label = spec['en_label'] if lang == 'en' else spec['ar_label']
             ai_notes.append(msg(
                 lang,
-                f"مؤشر ({label}): الرابط أو الصفحة تحتوي على كلمات شائعة في الاستدراج أو التصيد؛ تحقق من مصدر الرابط.",
-                f"Threat indicator ({label}): URL or page contains common phishing/scam terms; verify the source."
+                f"مؤشر ({label}): الرابط يحتوي على كلمات شائعة في الاستدراج أو التصيد؛ تحقق من مصدره.",
+                f"Threat indicator ({label}): URL contains common phishing/scam terms; verify the source."
             ))
 
     if html_text and not is_trusted_local:
@@ -288,26 +284,11 @@ def inspect_page_with_ai(url: str, domain: str, path_lower: str, query_lower: st
         if has_password_input and has_otp_cue:
             if 'Credential Harvesting / Phishing' not in detected_attacks:
                 detected_attacks.append('Credential Harvesting / Phishing')
-            ai_deductions += 20
+            ai_deductions += 25
             ai_notes.append(msg(
                 lang,
-                "طلب بيانات دخول ورمز تحقق: الصفحة تطلب بيانات حساسة خارج جهة رسمية أو محلية معروفة.",
-                "Credential and verification prompt: Page asks for sensitive login/OTP data outside a known official or local site."
-            ))
-
-        external_links_count = 0
-        for link_tag in soup.find_all('a', href=True):
-            abs_href = urljoin(url, link_tag['href'].strip())
-            link_host = urlparse(abs_href).netloc.lower().split(':')[0]
-            if link_host and link_host != domain and not link_host.endswith('.' + domain):
-                external_links_count += 1
-
-        if external_links_count >= 25:
-            ai_deductions += 10
-            ai_notes.append(msg(
-                lang,
-                f"روابط خارجية كثيرة ({external_links_count}): الصفحة تحتوي على عدد كبير من الروابط الخارجية.",
-                f"Many external links ({external_links_count}): Page contains a high number of external links."
+                "طلب بيانات دخول ورمز تحقق: الصفحة تجمع بين طلب كلمة المرور ورمز التحقق خارج جهة موثوقة.",
+                "Credential and verification prompt: Page combines password and verification code prompts outside a trusted site."
             ))
 
     return ai_deductions, ai_notes, detected_attacks
@@ -315,8 +296,7 @@ def inspect_page_with_ai(url: str, domain: str, path_lower: str, query_lower: st
 
 def analyze_html_sandbox(html_content: str, final_domain: str, entity_type: str, lang: str = 'ar'):
     """
-    Fast Stateless HTML Sandbox:
-    Inspects HTML statically via BeautifulSoup without executing scripts.
+    Static HTML Sandbox: checks for genuinely risky page behaviors.
     """
     deductions = 0
     findings = []
@@ -369,21 +349,12 @@ def analyze_html_sandbox(html_content: str, final_domain: str, entity_type: str,
             ))
             break
 
-    meta_refresh = soup.find('meta', attrs={'http-equiv': re.compile(r'^refresh$', re.I)})
-    if meta_refresh and 'url=' in meta_refresh.get('content', '').lower():
-        deductions += 20
-        findings.append(msg(
-            lang,
-            "إعادة توجيه تلقائية: الصفحة تحوّلك تلقائياً إلى رابط آخر.",
-            "Automatic redirect: The page redirects automatically to another destination."
-        ))
-
     return deductions, findings
 
 
 def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     """
-    Multi-Layer Risk Scoring + Page Inspection + Background Self-Learning.
+    Balanced Multi-Layer Risk Scoring + Final Destination Verification + Background Self-Learning.
     """
     score = 100
     warnings = []
@@ -440,7 +411,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "Direct IP address instead of a domain name: Common in untrusted or temporary hosts."
         ))
     elif domain.count('.') >= 3 and not domain.endswith('.sa') and not is_trusted_source:
-        score -= 15
+        score -= 10
         warnings.append(msg(
             lang,
             "نطاقات فرعية متعددة: قد تُستخدم لإخفاء النطاق الأساسي.",
@@ -448,7 +419,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         ))
 
     if not is_ip and not is_trusted_source and any(domain.endswith(tld) for tld in SUSPICIOUS_TLDS):
-        score -= 20
+        score -= 15
         warnings.append(msg(
             lang,
             "امتداد نطاق عالي المخاطر: يظهر بكثرة في الروابط المشبوهة.",
@@ -467,13 +438,6 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                 ))
 
     is_shortener = any(domain == s or domain.endswith('.' + s) for s in SHORTENER_DOMAINS)
-    if is_shortener:
-        score -= 15
-        warnings.append(msg(
-            lang,
-            "رابط مختصر: الوجهة النهائية مخفية خلف رابط مختصر.",
-            "Shortened URL: Final destination is hidden behind a shortener."
-        ))
 
     if not check_dns_resolution(domain):
         score -= 35
@@ -503,9 +467,11 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     final_url = url
     final_domain = domain
     html_text = ''
+    reached_destination = False
 
     try:
         with HTTP_SESSION.get(url, timeout=(1.5, 2.0), allow_redirects=True, stream=True) as response:
+            reached_destination = True
             final_url = response.url
             final_domain = urlparse(final_url).netloc.lower().split(':')[0]
 
@@ -515,21 +481,6 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                     f"تم التتبع عبر {len(response.history)} قفزة إلى: {final_domain}",
                     f"Traced across {len(response.history)} hop(s) to: {final_domain}"
                 )
-                dest_entity = classify_local_entity(final_domain)
-                is_dest_trusted = dest_entity in ('government', 'banking', 'local_entity', 'app_store', 'trusted_platform')
-                if (
-                    not is_shortener
-                    and not is_trusted_source
-                    and not is_dest_trusted
-                    and final_domain != domain
-                    and not final_domain.endswith('.' + domain)
-                ):
-                    score -= 20
-                    warnings.append(msg(
-                        lang,
-                        f"تغيير النطاق بعد التوجيه: انتقل من ({domain}) إلى ({final_domain}).",
-                        f"Redirected to another domain: Moved from ({domain}) to ({final_domain})."
-                    ))
 
             content_type = response.headers.get('Content-Type', '')
             if 'text/html' in content_type.lower():
@@ -557,6 +508,23 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     )
     score -= ai_deductions
     warnings.extend(ai_notes)
+
+    # Light adjustment for shortener only if final destination is clean and no threats were found
+    if is_shortener:
+        if reached_destination and not detected_attacks and score >= 85:
+            score -= 5
+            warnings.append(msg(
+                lang,
+                "رابط مختصر: تم التحقق من الوجهة النهائية وهي سليمة.",
+                "Shortened URL: Final destination was checked and looks clean."
+            ))
+        elif not reached_destination or detected_attacks:
+            score -= 15
+            warnings.append(msg(
+                lang,
+                "رابط مختصر: الوجهة النهائية مخفية أو تحتاج تحققاً إضافياً.",
+                "Shortened URL: Final destination could not be fully verified or shows risk signals."
+            ))
 
     score = max(0, min(100, score))
     AI_ENGINE.record_and_learn(final_domain, final_url, score, detected_attacks, final_entity)
