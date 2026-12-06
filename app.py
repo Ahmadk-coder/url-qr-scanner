@@ -34,6 +34,14 @@ TRUSTED_STORE_DOMAINS = {
     'appgallery.cloud.huawei.com'
 }
 
+TRUSTED_GLOBAL_DOMAINS = {
+    'youtube.com',
+    'youtu.be',
+    'google.com',
+    'github.com',
+    'microsoft.com'
+}
+
 KNOWN_BRANDS = {
     'absher': '.gov.sa',
     'nafath': '.gov.sa',
@@ -231,6 +239,8 @@ def classify_local_entity(hostname: str) -> str:
         return 'local_entity'
     if any(host == s or host.endswith('.' + s) for s in TRUSTED_STORE_DOMAINS):
         return 'app_store'
+    if matches_domain_set(host, TRUSTED_GLOBAL_DOMAINS):
+        return 'trusted_platform'
     return 'general'
 
 
@@ -252,7 +262,7 @@ def inspect_page_with_ai(url: str, domain: str, path_lower: str, query_lower: st
     ai_notes = []
     detected_attacks = []
 
-    is_trusted_local = entity_type in ('government', 'banking', 'local_entity', 'app_store')
+    is_trusted_local = entity_type in ('government', 'banking', 'local_entity', 'app_store', 'trusted_platform')
     combined_url = f"{domain}{path_lower}?{query_lower}".lower()
     lower_html = html_text.lower() if html_text else ''
 
@@ -311,7 +321,10 @@ def analyze_html_sandbox(html_content: str, final_domain: str, entity_type: str,
     deductions = 0
     findings = []
     soup = BeautifulSoup(html_content, 'html.parser')
-    is_official = entity_type in ('government', 'banking', 'local_entity', 'app_store') or final_domain.endswith(('.edu.sa', '.org.sa', '.com.sa'))
+    is_official = (
+        entity_type in ('government', 'banking', 'local_entity', 'app_store', 'trusted_platform')
+        or final_domain.endswith(('.edu.sa', '.org.sa', '.com.sa'))
+    )
 
     if soup.find('input', {'type': 'password'}) and not is_official:
         deductions += 25
@@ -393,7 +406,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
 
     is_ip = bool(IP_PATTERN.match(domain))
     source_entity = classify_local_entity(domain)
-    is_trusted_source = source_entity in ('government', 'banking', 'local_entity', 'app_store')
+    is_trusted_source = source_entity in ('government', 'banking', 'local_entity', 'app_store', 'trusted_platform')
 
     if path_lower.endswith(DANGEROUS_FILE_EXTS):
         score -= 40
@@ -503,7 +516,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                     f"Traced across {len(response.history)} hop(s) to: {final_domain}"
                 )
                 dest_entity = classify_local_entity(final_domain)
-                is_dest_trusted = dest_entity in ('government', 'banking', 'local_entity', 'app_store')
+                is_dest_trusted = dest_entity in ('government', 'banking', 'local_entity', 'app_store', 'trusted_platform')
                 if (
                     not is_shortener
                     and not is_trusted_source
