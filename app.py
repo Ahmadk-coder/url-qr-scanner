@@ -10,7 +10,6 @@ from pyzbar import pyzbar
 
 app = Flask(__name__)
 
-# Reuse HTTP session for faster TCP/TLS handshakes
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.headers.update({
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -40,7 +39,12 @@ KNOWN_BRANDS = {
 
 SUSPICIOUS_TLDS = {'.xyz', '.top', '.club', '.online', '.site', '.info', '.biz', '.click', '.link', '.zip', '.mov'}
 DANGEROUS_FILE_EXTS = ('.exe', '.apk', '.bat', '.cmd', '.scr', '.vbs', '.ps1', '.msi', '.iso', '.zip', '.rar')
+SUSPICIOUS_CONTENT_KEYWORDS = (
+    'verify your account', 'account suspended', 'update payment', 'confirm password',
+    'تحديث البيانات', 'توثيق الحساب', 'إيقاف الحساب', 'تحديث البطاقة', 'جائزة مجانية'
+)
 IP_PATTERN = re.compile(r'^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')
+BROKEN_PERCENT_ENCODING = re.compile(r'%(?![0-9A-Fa-f]{2})')
 MAX_HTML_BYTES = 150 * 1024
 
 
@@ -78,16 +82,15 @@ def has_punycode(text: str) -> bool:
     return bool(re.search(r'(^|[.@/])xn--', text.lower()))
 
 
+def has_broken_encoding(raw_url: str) -> bool:
+    return bool(BROKEN_PERCENT_ENCODING.search(raw_url))
+
+
 def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar'):
-    """
-    Fast Stateless HTML Sandbox:
-    Inspects HTML statically via BeautifulSoup without executing scripts.
-    """
     deductions = 0
     findings = []
     soup = BeautifulSoup(html_content, 'html.parser')
 
-    # 1. Password fields on non-official domains
     if soup.find('input', {'type': 'password'}):
         is_official = final_domain.endswith(('.gov.sa', '.edu.sa', '.org.sa', '.com.sa'))
         if not is_official:
@@ -98,7 +101,6 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
                 "Password field on generic domain: This page requests a password outside a verified official domain; avoid entering credentials unless trusted."
             ))
 
-    # 2. Forms submitting to a different external domain
     for form in soup.find_all('form'):
         action = form.get('action', '').strip()
         if action.startswith(('http://', 'https://')):
@@ -112,7 +114,6 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
                 ))
                 break
 
-    # 3. Hidden iframes
     for iframe in soup.find_all('iframe'):
         style = iframe.get('style', '').replace(' ', '').lower()
         if 'display:none' in style or 'visibility:hidden' in style or iframe.get('width') == '0' or iframe.get('height') == '0':
@@ -124,7 +125,6 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
             ))
             break
 
-    # 4. Obfuscated inline scripts
     for script in soup.find_all('script'):
         script_text = script.string or ''
         if any(pattern in script_text for pattern in ('eval(atob(', 'String.fromCharCode(', 'unescape(')):
@@ -136,7 +136,6 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
             ))
             break
 
-    # 5. Meta refresh auto-redirect
     meta_refresh = soup.find('meta', attrs={'http-equiv': re.compile(r'^refresh$', re.I)})
     if meta_refresh and 'url=' in meta_refresh.get('content', '').lower():
         deductions += 20
@@ -146,15 +145,22 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
             "Automatic Meta Refresh redirect: The page automatically redirects visitors to another destination."
         ))
 
+    visible_text = ' '.join(soup.stripped_strings).lower()
+    if visible_text and any(kw in visible_text for kw in SUSPICIOUS_CONTENT_KEYWORDS):
+        deductions += 20
+        findings.append(msg(
+            lang,
+            "محتوى نصي مشبوه: رصد عبارات شائعة في رسائل التصيد أو طلبات التحقق العاجلة داخل الصفحة.",
+            "Suspicious page text: Detected phrasing commonly associated with phishing or urgent verification prompts."
+        ))
+
     return deductions, findings
 
 
 def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
-    """
-    Fast & Accurate Multi-Layer Risk Scoring Model.
-    """
     score = 100
     warnings = []
+    content_inspected = False
 
     url = normalize_url(raw_url)
     decoded_url = unquote(url)
@@ -173,7 +179,14 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
 
     is_ip = bool(IP_PATTERN.match(domain))
 
-    # 1. Lexical & structural checks
+    if has_broken_encoding(url):
+        score -= 25
+        warnings.append(msg(
+            lang,
+            "ترميز رابط غير مكتمل أو مقطوع (%): يحتوي الرابط على تسلسل ترميز ناقص أو غير صالح قد يشير إلى رابط مبتور أو مشبوه.",
+            "Incomplete or broken URL encoding (%): The URL contains an incomplete or malformed percent-encoding sequence."
+        ))
+
     if path_lower.endswith(DANGEROUS_FILE_EXTS):
         score -= 40
         warnings.append(msg(
@@ -221,7 +234,6 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "High-risk top-level domain (TLD): This domain extension is commonly abused in suspicious campaigns."
         ))
 
-    # 2. Brand impersonation check
     if not is_ip:
         for brand, expected_suffix in KNOWN_BRANDS.items():
             if brand in domain and not domain.endswith(expected_suffix):
@@ -232,7 +244,6 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                     f"Potential brand impersonation ({brand}): Domain does not end with the official suffix ({expected_suffix})."
                 ))
 
-    # 3. Shortener check
     is_shortener = any(domain == s or domain.endswith('.' + s) for s in SHORTENER_DOMAINS)
     if is_shortener:
         score -= 15
@@ -242,7 +253,6 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "Shortened URL: The final destination is hidden behind a URL shortener; verify the sender."
         ))
 
-    # 4. DNS check
     if not check_dns_resolution(domain):
         score -= 35
         warnings.append(msg(
@@ -266,15 +276,22 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "Unencrypted HTTP connection: Traffic is not protected by HTTPS; never enter passwords or sensitive data."
         ))
 
-    # 5. Fast Redirect & Static HTML Sandbox inspection (No timeout/slowness notes)
     redirect_info = msg(lang, "مباشر (لا توجد إعادة توجيه)", "Direct (No redirects)")
     final_url = url
     final_domain = domain
 
     try:
-        with HTTP_SESSION.get(url, timeout=(1.5, 2.0), allow_redirects=True, stream=True) as response:
+        with HTTP_SESSION.get(url, timeout=(2.0, 3.0), allow_redirects=True, stream=True) as response:
             final_url = response.url
             final_domain = urlparse(final_url).netloc.lower().split(':')[0]
+
+            if response.status_code >= 400:
+                score -= 15
+                warnings.append(msg(
+                    lang,
+                    f"استجابة خادم غير طبيعية (HTTP {response.status_code}): تعذر الوصول إلى صفحة سليمة بشكل مباشر.",
+                    f"Abnormal server response (HTTP {response.status_code}): Unable to load a normal page directly."
+                ))
 
             if len(response.history) > 0:
                 redirect_info = msg(
@@ -297,6 +314,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                 sandbox_deductions, sandbox_findings = analyze_html_sandbox(html_text, final_domain, lang)
                 score -= sandbox_deductions
                 warnings.extend(sandbox_findings)
+                content_inspected = True
 
     except requests.exceptions.SSLError:
         if not is_ip and url.startswith('https://'):
@@ -307,7 +325,15 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                 "SSL/TLS certificate issue: Unable to verify the server's security certificate."
             ))
     except requests.exceptions.RequestException:
-        pass
+        score -= 15
+        warnings.append(msg(
+            lang,
+            "تعذر إتمام الفحص المباشر لمحتوى الصفحة: قد يكون الخادم بطيئاً أو يقيّد الفحص الآلي؛ تعامل مع الرابط بحذر.",
+            "Could not complete live page inspection: The server may be slow or blocking automated requests; proceed with caution."
+        ))
+
+    if not content_inspected and score > 85:
+        score = 85
 
     score = max(0, min(100, score))
 
@@ -374,7 +400,7 @@ def scan_qr():
         if not decoded_objects:
             return jsonify({'error': msg(lang, 'تعذر قراءة رمز QR من الصورة المرفوعة', 'Could not decode QR code from the uploaded image')}), 400
 
-        extracted_url = decoded_objects[0].data.decode('utf-8').strip()
+        extracted_url = decoded_objects[0].data.decode('utf-8', errors='replace').strip()
         score, status, warnings, final_url, redirect_info = evaluate_url_nca(extracted_url, lang)
 
         return jsonify({
