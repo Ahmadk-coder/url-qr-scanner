@@ -517,6 +517,7 @@
             if (!file) return;
 
             document.getElementById('qrInputForm').classList.add('hidden');
+            document.getElementById('qrResult').classList.add('hidden');
             document.getElementById('qrLoading').classList.remove('hidden');
 
             const reader = new FileReader();
@@ -525,38 +526,71 @@
                 img.onload = function () {
                     const canvas = document.createElement('canvas');
                     const ctx = canvas.getContext('2d');
-                    canvas.width = img.width;
-                    canvas.height = img.height;
-                    ctx.drawImage(img, 0, 0);
+
+                    const maxDim = 1200;
+                    let width = img.width;
+                    let height = img.height;
+                    if (width > maxDim || height > maxDim) {
+                        if (width > height) {
+                            height = Math.round((height * maxDim) / width);
+                            width = maxDim;
+                        } else {
+                            width = Math.round((width * maxDim) / height);
+                            height = maxDim;
+                        }
+                    }
+
+                    canvas.width = width;
+                    canvas.height = height;
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
                     const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
                     const code = jsQR(imageData.data, imageData.width, imageData.height, {
                         inversionAttempts: "attemptBoth"
                     });
 
-                    if (code && code.data) {
+                    if (code && code.data && code.data.trim()) {
                         sendUrlToBackend(code.data.trim(), 'qrResult', 'qrLoading', 'qrInputForm');
-                    } else {
-                        const formData = new FormData();
-                        formData.append('file', file);
-                        formData.append('lang', currentLang);
-
-                        fetch('/scan-qr', { method: 'POST', body: formData })
-                            .then(res => res.json())
-                            .then(data => {
-                                document.getElementById('qrLoading').classList.add('hidden');
-                                const resultDiv = document.getElementById('qrResult');
-                                resultDiv.classList.remove('hidden');
-                                renderResult(resultDiv, data.extracted_url || (currentLang === 'ar' ? 'لم يتم العثور على رابط' : 'No URL found'), data);
-                            })
-                            .catch(() => {
-                                document.getElementById('qrLoading').classList.add('hidden');
-                                document.getElementById('qrInputForm').classList.remove('hidden');
-                                alert(currentLang === 'ar' ? 'تعذر قراءة رمز QR من الصورة، تأكد من وضوحها.' : 'Could not read QR code from image.');
-                            });
+                        return;
                     }
+
+                    const formData = new FormData();
+                    formData.append('file', file);
+                    formData.append('lang', currentLang);
+
+                    fetch('/scan-qr', { method: 'POST', body: formData })
+                        .then(async res => {
+                            const data = await res.json().catch(() => ({}));
+                            return { ok: res.ok, data };
+                        })
+                        .then(({ ok, data }) => {
+                            document.getElementById('qrLoading').classList.add('hidden');
+                            if (!ok || data.error || !data.extracted_url) {
+                                document.getElementById('qrInputForm').classList.remove('hidden');
+                                alert(data.error || (currentLang === 'ar' ? 'تعذر قراءة رمز QR من الصورة، تأكد من وضوحها.' : 'Could not read QR code from image.'));
+                                return;
+                            }
+                            const resultDiv = document.getElementById('qrResult');
+                            resultDiv.classList.remove('hidden');
+                            renderResult(resultDiv, data.extracted_url, data);
+                        })
+                        .catch(() => {
+                            document.getElementById('qrLoading').classList.add('hidden');
+                            document.getElementById('qrInputForm').classList.remove('hidden');
+                            alert(currentLang === 'ar' ? 'تعذر الاتصال بالخادم أثناء قراءة رمز QR.' : 'Failed to reach server while scanning QR code.');
+                        });
+                };
+                img.onerror = function () {
+                    document.getElementById('qrLoading').classList.add('hidden');
+                    document.getElementById('qrInputForm').classList.remove('hidden');
+                    alert(currentLang === 'ar' ? 'تعذر تحميل الصورة المختارة.' : 'Could not load selected image.');
                 };
                 img.src = e.target.result;
+            };
+            reader.onerror = function () {
+                document.getElementById('qrLoading').classList.add('hidden');
+                document.getElementById('qrInputForm').classList.remove('hidden');
+                alert(currentLang === 'ar' ? 'حدث خطأ أثناء قراءة الملف.' : 'Error reading file.');
             };
             reader.readAsDataURL(file);
         }
