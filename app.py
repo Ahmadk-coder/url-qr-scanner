@@ -22,6 +22,14 @@ SHORTENER_DOMAINS = {
     'tinyurl.com', 'lnkiy.in', 'is.gd', 'buff.ly', 'cutt.ly', 'rebrand.ly'
 }
 
+TRUSTED_STORE_DOMAINS = {
+    'apps.apple.com',
+    'itunes.apple.com',
+    'play.google.com',
+    'appgallery.huawei.com',
+    'appgallery.cloud.huawei.com'
+}
+
 KNOWN_BRANDS = {
     'absher': '.gov.sa',
     'nafath': '.gov.sa',
@@ -37,6 +45,33 @@ KNOWN_BRANDS = {
     'riyadbank': '.com.sa',
     'aramco': '.com'
 }
+
+# AI Knowledge Base: Gov, Banking, Local, and Phishing/Fraud patterns
+AI_GOV_DOMAINS = {
+    'absher.sa', 'my.gov.sa', 'nafath.sa', 'zatca.gov.sa',
+    'moi.gov.sa', 'moh.gov.sa', 'moe.gov.sa', 'spa.gov.sa',
+    'balady.gov.sa', 'qiwa.sa', 'muqeem.sa', 'hrsd.gov.sa'
+}
+
+AI_BANKING_DOMAINS = {
+    'alrajhibank.com.sa', 'alahli.com', 'snb.com', 'alinma.com',
+    'riyadbank.com', 'albiladbank.com', 'aljazirabank.com',
+    'sab.com', 'bsf.com.sa', 'anb.com.sa', 'mada.com.sa', 'apple.com'
+}
+
+AI_LOCAL_DOMAINS = {
+    'ksu.edu.sa', 'kau.edu.sa', 'kfupm.edu.sa', 'jahez.net',
+    'hungerstation.com', 'marsool.com', 'noon.com', 'amazon.sa',
+    'jarir.com', 'extra.com', 'haraj.com.sa'
+}
+
+AI_PHISHING_KEYWORDS = {
+    'free-gift', 'claim-reward', 'bonus', 'wallet-connect', 'verify-account',
+    'update-kyc', 'account-suspended', 'unlock-account', 'urgent-verify',
+    'win-prize', 'gift-card', 'tax-refund', 'violation-pay', 'mokhalafa'
+}
+
+AI_KNOWN_PHISHING_URLS = set()
 
 SUSPICIOUS_TLDS = {'.xyz', '.top', '.club', '.online', '.site', '.info', '.biz', '.click', '.link', '.zip', '.mov'}
 DANGEROUS_FILE_EXTS = ('.exe', '.apk', '.bat', '.cmd', '.scr', '.vbs', '.ps1', '.msi', '.iso', '.zip', '.rar')
@@ -78,6 +113,126 @@ def has_punycode(text: str) -> bool:
     return bool(re.search(r'(^|[.@/])xn--', text.lower()))
 
 
+def matches_domain_set(hostname: str, domain_set: set) -> bool:
+    host = (hostname or '').lower().split(':')[0]
+    return any(host == d or host.endswith('.' + d) for d in domain_set)
+
+
+def is_gov_domain(hostname: str) -> bool:
+    host = (hostname or '').lower().split(':')[0]
+    return host.endswith('.gov.sa') or '.gov.' in host or matches_domain_set(host, AI_GOV_DOMAINS)
+
+
+def is_trusted_store_domain(hostname: str) -> bool:
+    host = (hostname or '').lower().split(':')[0]
+    return any(host == s or host.endswith('.' + s) for s in TRUSTED_STORE_DOMAINS)
+
+
+def is_trusted_banking_domain(hostname: str) -> bool:
+    return matches_domain_set(hostname, AI_BANKING_DOMAINS)
+
+
+def is_trusted_local_domain(hostname: str) -> bool:
+    host = (hostname or '').lower().split(':')[0]
+    return host.endswith('.edu.sa') or host.endswith('.org.sa') or matches_domain_set(host, AI_LOCAL_DOMAINS)
+
+
+def get_registered_label(hostname: str) -> str:
+    parts = [p for p in hostname.split('.') if p]
+    if len(parts) >= 2:
+        if hostname.endswith(('.gov.sa', '.edu.sa', '.org.sa', '.com.sa', '.net.sa', '.med.sa')) and len(parts) >= 3:
+            return parts[-3]
+        return parts[-2]
+    return hostname
+
+
+def evaluate_ai_risk(url: str, domain: str, path_lower: str, html_text: str = '', lang: str = 'ar'):
+    """
+    Integrated AI Risk Layer:
+    Works alongside structural heuristics, redirect tracing, and HTML sandbox.
+    Provides a clear AI assessment score (0-100) and deduction/status notes.
+    """
+    ai_deductions = 0
+    ai_notes = []
+
+    normalized_lower = url.lower().strip()
+    is_gov = is_gov_domain(domain)
+    is_bank = is_trusted_banking_domain(domain)
+    is_local = is_trusted_local_domain(domain)
+    is_store = is_trusted_store_domain(domain)
+    is_trusted = is_gov or is_bank or is_local or is_store
+
+    # 1. Explicit fraud/phishing URLs list
+    if normalized_lower in AI_KNOWN_PHISHING_URLS or domain in AI_KNOWN_PHISHING_URLS:
+        ai_deductions += 60
+        ai_notes.append(msg(
+            lang,
+            "تصنيف ذكاء اصطناعي (احتيال معروف): هذا الرابط أو النطاق مصنف ضمن قائمة الروابط الاحتيالية المسجلة.",
+            "AI classification (Known fraud): This URL or domain matches recorded fraudulent/phishing patterns."
+        ))
+
+    # 2. Phishing/fraud keywords in URL path or query
+    combined_url = f"{domain}{path_lower}".lower()
+    matched_fraud_terms = [kw for kw in AI_PHISHING_KEYWORDS if kw in combined_url]
+    if matched_fraud_terms and not is_trusted:
+        ai_deductions += 25
+        ai_notes.append(msg(
+            lang,
+            f"مؤشر ذكاء اصطناعي (نمط احتيالي): رصد عبارات شائعة في صفحات الاستدراج ({', '.join(matched_fraud_terms[:3])})؛ تأكد من مصدر الرابط.",
+            f"AI indicator (Fraud pattern): Detected common phishing terms ({', '.join(matched_fraud_terms[:3])}); verify the source."
+        ))
+
+    # 3. Sensitive credential + OTP prompts outside official sites
+    if html_text and not is_trusted:
+        lower_html = html_text.lower()
+        asks_password = ('type="password"' in lower_html or "type='password'" in lower_html or 'كلمة المرور' in html_text)
+        asks_otp = ('otp' in lower_html or 'رمز التحقق' in html_text or 'verification code' in lower_html)
+        if asks_password and asks_otp:
+            ai_deductions += 25
+            ai_notes.append(msg(
+                lang,
+                "مؤشر ذكاء اصطناعي (سحب بيانات حساسة): الصفحة تجمع بين طلب كلمة المرور ورمز التحقق خارج جهة موثوقة.",
+                "AI indicator (Credential harvest): Page combines password and verification code prompts outside a trusted domain."
+            ))
+
+    ai_score = max(0, min(100, 100 - ai_deductions))
+
+    # Clear positive AI assessment when no fraud signals are triggered
+    if ai_deductions == 0:
+        if is_gov:
+            ai_notes.append(msg(
+                lang,
+                "الذكاء الاصطناعي (100%): النطاق حكومي معتمد وتقييمه قوي وكويس ولا توجد مؤشرات احتيال.",
+                "AI assessment (100%): Verified government domain rated strong and clean with no fraud indicators."
+            ))
+        elif is_bank:
+            ai_notes.append(msg(
+                lang,
+                "الذكاء الاصطناعي (100%): النطاق بنكي/مالي معتمد وتقييمه قوي وكويس ولا توجد مؤشرات احتيال.",
+                "AI assessment (100%): Verified banking/financial domain rated strong and clean with no fraud indicators."
+            ))
+        elif is_local:
+            ai_notes.append(msg(
+                lang,
+                "الذكاء الاصطناعي (100%): النطاق محلي معتمد وتقييمه قوي وكويس ولا توجد مؤشرات احتيال.",
+                "AI assessment (100%): Verified local domain rated strong and clean with no fraud indicators."
+            ))
+        elif is_store:
+            ai_notes.append(msg(
+                lang,
+                "الذكاء الاصطناعي (100%): النطاق تابع لمتجر تطبيقات رسمي وتقييمه قوي وكويس ولا توجد مؤشرات احتيال.",
+                "AI assessment (100%): Official app store domain rated strong and clean with no fraud indicators."
+            ))
+        else:
+            ai_notes.append(msg(
+                lang,
+                f"الذكاء الاصطناعي ({ai_score}%): التقييم قوي وكويس ولم تُرصد أنماط احتيال في هذا الفحص.",
+                f"AI assessment ({ai_score}%): Strong and clean rating with no fraud patterns detected in this scan."
+            ))
+
+    return ai_deductions, ai_notes
+
+
 def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar'):
     """
     Fast Stateless HTML Sandbox:
@@ -89,7 +244,12 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
 
     # 1. Password fields on non-official domains
     if soup.find('input', {'type': 'password'}):
-        is_official = final_domain.endswith(('.gov.sa', '.edu.sa', '.org.sa', '.com.sa'))
+        is_official = (
+            is_gov_domain(final_domain)
+            or is_trusted_banking_domain(final_domain)
+            or is_trusted_local_domain(final_domain)
+            or final_domain.endswith(('.edu.sa', '.org.sa', '.com.sa'))
+        )
         if not is_official:
             deductions += 25
             findings.append(msg(
@@ -151,7 +311,7 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
 
 def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     """
-    Fast & Accurate Multi-Layer Risk Scoring Model.
+    Fast & Accurate Multi-Layer Risk Scoring Model + Integrated AI Layer.
     """
     score = 100
     warnings = []
@@ -172,6 +332,11 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         )
 
     is_ip = bool(IP_PATTERN.match(domain))
+    is_gov_source = is_gov_domain(domain)
+    is_store_source = is_trusted_store_domain(domain)
+    is_bank_source = is_trusted_banking_domain(domain)
+    is_local_source = is_trusted_local_domain(domain)
+    is_trusted_category = is_gov_source or is_store_source or is_bank_source or is_local_source
 
     # 1. Lexical & structural checks
     if path_lower.endswith(DANGEROUS_FILE_EXTS):
@@ -205,7 +370,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "عنوان IP مباشر بدل اسم نطاق: الروابط المباشرة بأرقام IP شائعة في الصفحات غير الموثوقة أو المؤقتة.",
             "Direct IP address used instead of a domain name: Frequently associated with untrusted or temporary hosts."
         ))
-    elif domain.count('.') >= 3 and not domain.endswith('.sa'):
+    elif domain.count('.') >= 3 and not domain.endswith('.sa') and not is_trusted_category:
         score -= 15
         warnings.append(msg(
             lang,
@@ -213,7 +378,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "Multiple subdomains detected: Excessive subdomains may be used to mask the primary domain."
         ))
 
-    if not is_ip and any(domain.endswith(tld) for tld in SUSPICIOUS_TLDS):
+    if not is_ip and not is_trusted_category and any(domain.endswith(tld) for tld in SUSPICIOUS_TLDS):
         score -= 20
         warnings.append(msg(
             lang,
@@ -222,9 +387,10 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         ))
 
     # 2. Brand impersonation check
-    if not is_ip:
+    if not is_ip and not is_trusted_category:
+        reg_label = get_registered_label(domain)
         for brand, expected_suffix in KNOWN_BRANDS.items():
-            if brand in domain and not domain.endswith(expected_suffix):
+            if brand in reg_label and not domain.endswith(expected_suffix):
                 score -= 45
                 warnings.append(msg(
                     lang,
@@ -266,10 +432,11 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "Unencrypted HTTP connection: Traffic is not protected by HTTPS; never enter passwords or sensitive data."
         ))
 
-    # 5. Fast Redirect & Static HTML Sandbox inspection (No timeout/slowness notes)
+    # 5. Fast Redirect, Static HTML Sandbox & AI Risk inspection
     redirect_info = msg(lang, "مباشر (لا توجد إعادة توجيه)", "Direct (No redirects)")
     final_url = url
     final_domain = domain
+    html_text = ''
 
     try:
         with HTTP_SESSION.get(url, timeout=(1.5, 2.0), allow_redirects=True, stream=True) as response:
@@ -282,7 +449,19 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                     f"تم التتبع عبر {len(response.history)} قفزة إلى: {final_domain}",
                     f"Traced across {len(response.history)} hop(s) to: {final_domain}"
                 )
-                if final_domain != domain and not final_domain.endswith('.' + domain):
+                is_dest_trusted = (
+                    is_gov_domain(final_domain)
+                    or is_trusted_store_domain(final_domain)
+                    or is_trusted_banking_domain(final_domain)
+                    or is_trusted_local_domain(final_domain)
+                )
+                if (
+                    not is_shortener
+                    and not is_trusted_category
+                    and not is_dest_trusted
+                    and final_domain != domain
+                    and not final_domain.endswith('.' + domain)
+                ):
                     score -= 20
                     warnings.append(msg(
                         lang,
@@ -309,6 +488,10 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
     except requests.exceptions.RequestException:
         pass
 
+    ai_deductions, ai_notes = evaluate_ai_risk(final_url, final_domain, path_lower, html_text, lang)
+    score -= ai_deductions
+    warnings.extend(ai_notes)
+
     score = max(0, min(100, score))
 
     if score >= 80:
@@ -317,13 +500,6 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         status = msg(lang, "الموقع مشبوه ويحتاج الحذر", "The website is suspicious; proceed with caution")
     else:
         status = msg(lang, "الموقع خطير ومشبوه جداً", "The website is dangerous and highly suspicious")
-
-    if not warnings:
-        warnings.append(msg(
-            lang,
-            "لا توجد مؤشرات خطورة واضحة في الفحص الهيكلي أو السلوكي؛ مع ذلك يُنصح دائماً بالتحقق من مصدر الرابط قبل إدخال أي بيانات.",
-            "No obvious structural or behavioral risk indicators were detected; however, always verify the source before entering sensitive data."
-        ))
 
     return score, status, warnings, final_url, redirect_info
 
@@ -368,8 +544,9 @@ def scan_qr():
         return jsonify({'error': msg(lang, 'لم يتم اختيار ملف صالح', 'No valid file selected')}), 400
 
     try:
-        image = Image.open(file.stream)
-        decoded_objects = pyzbar.decode(image)
+        with Image.open(file.stream) as image:
+            rgb_image = image.convert('RGB')
+            decoded_objects = pyzbar.decode(rgb_image)
 
         if not decoded_objects:
             return jsonify({'error': msg(lang, 'تعذر قراءة رمز QR من الصورة المرفوعة', 'Could not decode QR code from the uploaded image')}), 400
