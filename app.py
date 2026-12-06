@@ -24,7 +24,23 @@ SHORTENER_DOMAINS = {
     'tinyurl.com', 'lnkiy.in', 'is.gd', 'buff.ly', 'cutt.ly', 'rebrand.ly'
 }
 
-TRUSTED_APP_STORES = {'apps.apple.com', 'play.google.com'}
+TRUSTED_APP_STORES = {
+    'apps.apple.com',
+    'play.google.com',
+    'appgallery.huawei.com',
+    'apps.microsoft.com'
+}
+
+TRUSTED_SA_OFFICIAL_SUFFIXES = (
+    '.gov.sa',
+    '.edu.sa',
+    '.mil.sa',
+    '.sch.sa',
+    '.org.sa',
+    '.com.sa',
+    '.net.sa',
+    '.med.sa'
+)
 
 KNOWN_BRANDS = {
     'absher': '.gov.sa',
@@ -102,6 +118,10 @@ def build_url_ai_model():
         ("https www coursera org courses cybersecurity", 0),
         ("https apps apple com app store official download", 0),
         ("https play google com store apps official", 0),
+        ("https appgallery huawei com app official store", 0),
+        ("https apps microsoft com store official app", 0),
+        ("https www monshaat gov sa services portal", 0),
+        ("https www mhrs com sa health services", 0),
 
         # --- Suspicious / Phishing / Deceptive / Malformed patterns (label = 1) ---
         ("http 192 168 1 1 login verify account", 1),
@@ -180,9 +200,18 @@ def predict_ai_risk(url: str, page_summary: str = "") -> float:
     return round(prob_phishing, 3)
 
 
-def is_trusted_store(hostname: str) -> bool:
+def is_trusted_app_store(hostname: str) -> bool:
     clean_host = (hostname or '').lower().split(':')[0]
     return any(clean_host == s or clean_host.endswith('.' + s) for s in TRUSTED_APP_STORES)
+
+
+def is_trusted_sa_official(hostname: str) -> bool:
+    clean_host = (hostname or '').lower().split(':')[0]
+    return any(clean_host.endswith(suffix) for suffix in TRUSTED_SA_OFFICIAL_SUFFIXES)
+
+
+def is_trusted_official_domain(hostname: str) -> bool:
+    return is_trusted_app_store(hostname) or is_trusted_sa_official(hostname)
 
 
 def resolve_lang(explicit_lang=None) -> str:
@@ -233,7 +262,7 @@ def analyze_html_sandbox(html_content: str, final_domain: str, lang: str = 'ar')
     page_summary = f"{title_text} {visible_text}"[:600]
 
     if soup.find('input', {'type': 'password'}):
-        is_official = final_domain.endswith(('.gov.sa', '.edu.sa', '.org.sa', '.com.sa')) or is_trusted_store(final_domain)
+        is_official = is_trusted_official_domain(final_domain)
         if not is_official:
             deductions += 25
             findings.append(msg(
@@ -360,7 +389,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
             "عنوان IP مباشر بدل اسم نطاق: الروابط المباشرة بأرقام IP شائعة في الصفحات غير الموثوقة أو المؤقتة.",
             "Direct IP address used instead of a domain name: Frequently associated with untrusted or temporary hosts."
         ))
-    elif domain.count('.') >= 3 and not domain.endswith('.sa') and not is_trusted_store(domain):
+    elif domain.count('.') >= 3 and not is_trusted_official_domain(domain):
         score -= 15
         warnings.append(msg(
             lang,
@@ -369,7 +398,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         ))
 
     if not is_ip and any(domain.endswith(tld) for tld in SUSPICIOUS_TLDS):
-        deduction = 5 if is_trusted_store(domain) else 20
+        deduction = 5 if is_trusted_official_domain(domain) else 20
         score -= deduction
         warnings.append(msg(
             lang,
@@ -427,9 +456,9 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
         with HTTP_SESSION.get(url, timeout=(2.0, 3.0), allow_redirects=True, stream=True) as response:
             final_url = response.url
             final_domain = urlparse(final_url).netloc.lower().split(':')[0]
-            trusted_store_involved = is_trusted_store(domain) or is_trusted_store(final_domain)
+            trusted_official_involved = is_trusted_official_domain(domain) or is_trusted_official_domain(final_domain)
 
-            if response.status_code >= 400 and not trusted_store_involved:
+            if response.status_code >= 400 and not trusted_official_involved:
                 score -= 15
                 warnings.append(msg(
                     lang,
@@ -444,7 +473,7 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                     f"Traced across {len(response.history)} hop(s) to: {final_domain}"
                 )
                 if final_domain != domain and not final_domain.endswith('.' + domain):
-                    redirect_deduction = 5 if trusted_store_involved else 20
+                    redirect_deduction = 5 if trusted_official_involved else 20
                     score -= redirect_deduction
                     warnings.append(msg(
                         lang,
@@ -470,107 +499,5 @@ def evaluate_url_nca(raw_url: str, lang: str = 'ar'):
                 "SSL/TLS certificate issue: Unable to verify the server's security certificate."
             ))
     except requests.exceptions.RequestException:
-        if not is_trusted_store(domain):
-            score -= 15
-            warnings.append(msg(
-                lang,
-                "تعذر إتمام الفحص المباشر لمحتوى الصفحة: قد يكون الخادم بطيئاً أو يقيّد الفحص الآلي؛ تعامل مع الرابط بحذر.",
-                "Could not complete live page inspection: The server may be slow or blocking automated requests; proceed with caution."
-            ))
-
-    ai_risk = predict_ai_risk(final_url, page_summary)
-    if ai_risk >= 0.65 and not is_trusted_store(final_domain):
-        ai_deduction = int(round(ai_risk * 25))
-        score -= ai_deduction
-        warnings.append(msg(
-            lang,
-            f"مؤشر ذكاء اصطناعي (احتمالية خطورة {int(ai_risk * 100)}%): رصد نموذج التعلم الآلي أنماطاً قريبة من الروابط أو الصفحات المشبوهة.",
-            f"AI risk indicator ({int(ai_risk * 100)}% probability): ML model detected patterns similar to suspicious URLs or pages."
-        ))
-
-    if not content_inspected and score > 85 and not is_trusted_store(final_domain):
-        score = 85
-
-    score = max(0, min(100, score))
-
-    if score >= 80:
-        status = msg(lang, "الموقع يبدو آمن", "The website appears safe")
-    elif score >= 50:
-        status = msg(lang, "الموقع مشبوه ويحتاج الحذر", "The website is suspicious; proceed with caution")
-    else:
-        status = msg(lang, "الموقع خطير ومشبوه جداً", "The website is dangerous and highly suspicious")
-
-    if not warnings:
-        warnings.append(msg(
-            lang,
-            "لا توجد مؤشرات خطورة واضحة في الفحص الهيكلي أو السلوكي أو نموذج الذكاء الاصطناعي؛ مع ذلك يُنصح دائماً بالتحقق من مصدر الرابط قبل إدخال أي بيانات.",
-            "No obvious structural, behavioral, or AI risk indicators were detected; however, always verify the source before entering sensitive data."
-        ))
-
-    return score, status, warnings, final_url, redirect_info
-
-
-@app.route('/')
-def home():
-    return render_template('index.html')
-
-
-@app.route('/scan', methods=['POST'])
-def scan():
-    data = request.get_json(silent=True) or {}
-    lang = resolve_lang(data.get('lang'))
-
-    if 'url' not in data:
-        return jsonify({'error': msg(lang, 'الرجاء إرسال الرابط بشكل صحيح', 'Please provide a valid URL')}), 400
-
-    raw_url = str(data.get('url', '')).strip()
-    if not raw_url:
-        return jsonify({'error': msg(lang, 'حقل الرابط فارغ', 'URL field is empty')}), 400
-
-    score, status, warnings, final_url, redirect_info = evaluate_url_nca(raw_url, lang)
-
-    return jsonify({
-        'url': final_url,
-        'score': score,
-        'status': status,
-        'warnings': warnings,
-        'redirect_info': redirect_info
-    })
-
-
-@app.route('/scan-qr', methods=['POST'])
-def scan_qr():
-    lang = resolve_lang(request.form.get('lang'))
-
-    if 'file' not in request.files:
-        return jsonify({'error': msg(lang, 'لم يتم إرفاق صورة الباركود', 'No QR image attached')}), 400
-
-    file = request.files['file']
-    if not file or file.filename == '':
-        return jsonify({'error': msg(lang, 'لم يتم اختيار ملف صالح', 'No valid file selected')}), 400
-
-    try:
-        image = Image.open(file.stream)
-        decoded_objects = pyzbar.decode(image)
-
-        if not decoded_objects:
-            return jsonify({'error': msg(lang, 'تعذر قراءة رمز QR من الصورة المرفوعة', 'Could not decode QR code from the uploaded image')}), 400
-
-        extracted_url = decoded_objects[0].data.decode('utf-8', errors='replace').strip()
-        score, status, warnings, final_url, redirect_info = evaluate_url_nca(extracted_url, lang)
-
-        return jsonify({
-            'success': True,
-            'extracted_url': final_url,
-            'score': score,
-            'status': status,
-            'warnings': warnings,
-            'redirect_info': redirect_info
-        })
-    except Exception as e:
-        return jsonify({'error': msg(lang, f'خطأ في معالجة الصورة: {str(e)}', f'Error processing image: {str(e)}')}), 500
-
-
-if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=False)
+        if not is_trusted_official_domain(domain):
+            score
